@@ -1,5 +1,10 @@
 # IRD eTAX stamping — handoff (the part Tenafy does NOT automate)
 
+> Historical walkthrough. The newer, not-yet-deployed attended Windows helper is
+> described in [Windows workstation](stamping/windows-workstation.md). The owner
+> requested online staff payment for that workflow; the older offline choice
+> below is not its default. Real portal/Windows acceptance is still pending.
+
 Reconstructed from the 2026-10-09 Zoom walkthrough (Dennese), frames + transcript. Worked example:
 **Tai Yuen 25/F**, 12-month lease 17 Oct 2026 → 16 Oct 2027, HK$19,000/month, signed 8 Oct 2026.
 Result: **total HK$570, tenant share HK$285** (exactly half).

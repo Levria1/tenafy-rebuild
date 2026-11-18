@@ -1,0 +1,473 @@
+{
+  "verified": false,
+  "notes": "Mapping template only. Validate selectors and the final filing/payment boundary in an attended ITP walkthrough before setting verified=true. No live application may run with this template unchanged.",
+  "start_url": "https://etax.ird.gov.hk/",
+  "timeout_ms": 20000,
+  "irreversible_selectors": [
+    "#REPLACE_WITH_IRD_SIGN_AND_SUBMIT_BUTTON",
+    "#REPLACE_WITH_IRD_FILING_FORM"
+  ],
+  "prepare_steps": [
+    {
+      "action": "click",
+      "locator": {
+        "role": "link",
+        "name": "Individual Tax Portal"
+      }
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "TIN",
+        "exact": false
+      },
+      "path": "$tin"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Password"
+      },
+      "path": "$password"
+    },
+    {
+      "action": "click",
+      "locator": {
+        "role": "button",
+        "name": "Login"
+      }
+    },
+    {
+      "action": "click",
+      "locator": {
+        "role": "link",
+        "name": "Other Services"
+      }
+    },
+    {
+      "action": "click",
+      "locator": {
+        "role": "link",
+        "name": "Stamp Duty"
+      }
+    },
+    {
+      "action": "click",
+      "locator": {
+        "role": "link",
+        "name": "Stamping on Property Document"
+      }
+    },
+    {
+      "action": "click",
+      "locator": {
+        "role": "link",
+        "name": "Tenancy Agreement"
+      }
+    },
+    {
+      "action": "click",
+      "locator": {
+        "role": "button",
+        "name": "Single Application"
+      }
+    },
+    {
+      "action": "click",
+      "locator": {
+        "role": "button",
+        "name": "Continue"
+      }
+    },
+    {
+      "action": "click",
+      "locator": {
+        "role": "button",
+        "name": "Begin application form"
+      }
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Date of Signing"
+      },
+      "path": "signed_on",
+      "format": "dmy"
+    },
+    {
+      "action": "select",
+      "locator": {
+        "label": "No. of duplicate tenancy agreement signed"
+      },
+      "path": "duplicates"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Flat/Room"
+      },
+      "path": "address.flat"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Floor"
+      },
+      "path": "address.floor"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Block"
+      },
+      "path": "address.block"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Building"
+      },
+      "path": "address.building"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Estate"
+      },
+      "path": "address.estate"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "No. and Name of Street"
+      },
+      "path": "address.street"
+    },
+    {
+      "action": "select",
+      "locator": {
+        "label": "District"
+      },
+      "path": "address.district"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Start Date"
+      },
+      "path": "term.start",
+      "format": "dmy"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "End Date"
+      },
+      "path": "term.end",
+      "format": "dmy"
+    },
+    {
+      "action": "fill",
+      "when": {
+        "path": "rent.field",
+        "equals": "total"
+      },
+      "locator": {
+        "label": "Total Rent"
+      },
+      "path": "rent.amount",
+      "format": "money"
+    },
+    {
+      "action": "fill",
+      "when": {
+        "path": "rent.field",
+        "equals": "monthly"
+      },
+      "locator": {
+        "label": "Monthly Rent"
+      },
+      "path": "rent.amount",
+      "format": "money"
+    },
+    {
+      "action": "select",
+      "locator": {
+        "label": "No. of landlords"
+      },
+      "value": "1"
+    },
+    {
+      "action": "select",
+      "locator": {
+        "label": "No. of tenants"
+      },
+      "path": "tenants",
+      "format": "count"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Landlord English name"
+      },
+      "path": "landlord.english_name"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Landlord Business Registration No."
+      },
+      "path": "landlord.br_no"
+    },
+    {
+      "action": "repeat",
+      "path": "tenants",
+      "steps": [
+        {
+          "action": "fill",
+          "locator": {
+            "label": "Tenant {index} English name"
+          },
+          "path": "tenant.english_name"
+        },
+        {
+          "action": "select",
+          "locator": {
+            "label": "Tenant {index} ID type"
+          },
+          "path": "tenant.id_type",
+          "map": {
+            "hkid": "H",
+            "passport": "P",
+            "business_registration": "B"
+          }
+        },
+        {
+          "action": "fill",
+          "locator": {
+            "label": "Tenant {index} ID number"
+          },
+          "path": "tenant.id_no"
+        },
+        {
+          "action": "fill",
+          "when": {
+            "path": "tenant.id_type",
+            "equals": "passport"
+          },
+          "locator": {
+            "label": "Tenant {index} correspondence address line 1"
+          },
+          "path": "tenant.correspondence_address",
+          "fallback_path": "address",
+          "format": "address_line_1"
+        },
+        {
+          "action": "fill",
+          "when": {
+            "path": "tenant.id_type",
+            "equals": "passport"
+          },
+          "locator": {
+            "label": "Tenant {index} correspondence address line 2"
+          },
+          "path": "tenant.correspondence_address",
+          "fallback_path": "address",
+          "format": "address_line_2"
+        },
+        {
+          "action": "fill",
+          "when": {
+            "path": "tenant.id_type",
+            "equals": "passport"
+          },
+          "locator": {
+            "label": "Tenant {index} correspondence address line 3"
+          },
+          "path": "tenant.correspondence_address",
+          "fallback_path": "address",
+          "format": "address_line_3"
+        },
+        {
+          "action": "fill",
+          "when": {
+            "path": "tenant.id_type",
+            "equals": "passport"
+          },
+          "locator": {
+            "label": "Tenant {index} correspondence address line 4"
+          },
+          "path": "tenant.correspondence_address",
+          "fallback_path": "address",
+          "format": "address_line_4"
+        },
+        {
+          "action": "fill",
+          "when": {
+            "path": "tenant.id_type",
+            "equals": "passport"
+          },
+          "locator": {
+            "label": "Tenant {index} correspondence address line 5"
+          },
+          "path": "tenant.correspondence_address",
+          "fallback_path": "address",
+          "format": "address_line_5"
+        }
+      ]
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Applicant name"
+      },
+      "path": "applicant_name"
+    },
+    {
+      "action": "select",
+      "locator": {
+        "label": "Applicant capacity"
+      },
+      "path": "applicant_capacity",
+      "map": {
+        "landlord": "LL",
+        "tenant": "LT",
+        "agent": "RA"
+      }
+    },
+    {
+      "action": "click",
+      "locator": {
+        "role": "button",
+        "name": "Continue"
+      }
+    }
+  ],
+  "review_checks": [
+    {
+      "path": "signed_on",
+      "format": "dmy",
+      "locator": {
+        "css": "#REPLACE_REVIEW_SIGNING_DATE"
+      }
+    },
+    {
+      "path": "term.start",
+      "format": "dmy",
+      "locator": {
+        "css": "#REPLACE_REVIEW_START"
+      }
+    },
+    {
+      "path": "term.end",
+      "format": "dmy",
+      "locator": {
+        "css": "#REPLACE_REVIEW_END"
+      }
+    },
+    {
+      "path": "rent.amount",
+      "format": "money",
+      "locator": {
+        "css": "#REPLACE_REVIEW_RENT"
+      }
+    },
+    {
+      "path": "landlord.english_name",
+      "locator": {
+        "css": "#REPLACE_REVIEW_LANDLORD"
+      }
+    },
+    {
+      "path": "tenants.*.english_name",
+      "locator": {
+        "css": "#REPLACE_REVIEW_TENANT_{index}"
+      }
+    },
+    {
+      "path": "rent.field",
+      "locator": {
+        "css": "#REPLACE_REVIEW_RENT_FIELD"
+      }
+    },
+    {
+      "path": "duplicates",
+      "locator": {
+        "css": "#REPLACE_REVIEW_DUPLICATES"
+      }
+    },
+    {
+      "path": "landlord.br_no",
+      "locator": {
+        "css": "#REPLACE_REVIEW_LANDLORD_BR_NO"
+      }
+    },
+    {
+      "path": "address",
+      "locator": {
+        "css": "#REPLACE_REVIEW_ADDRESS"
+      },
+      "format": "address"
+    },
+    {
+      "path": "tenants.*.id_no",
+      "locator": {
+        "css": "#REPLACE_REVIEW_TENANTS_{index}_ID_NO"
+      }
+    },
+    {
+      "path": "tenants.*.id_type",
+      "locator": {
+        "css": "#REPLACE_REVIEW_TENANTS_{index}_ID_TYPE"
+      }
+    },
+    {
+      "path": "applicant_name",
+      "locator": {
+        "css": "#REPLACE_REVIEW_APPLICANT_NAME"
+      }
+    },
+    {
+      "path": "applicant_capacity",
+      "locator": {
+        "css": "#REPLACE_REVIEW_APPLICANT_CAPACITY"
+      }
+    }
+  ],
+  "amount_due": {
+    "css": "#REPLACE_IRD_AMOUNT_DUE"
+  },
+  "submit_steps": [
+    {
+      "action": "select",
+      "locator": {
+        "label": "Payment mode"
+      },
+      "value": "online"
+    },
+    {
+      "action": "fill",
+      "locator": {
+        "label": "Password"
+      },
+      "path": "$password"
+    },
+    {
+      "action": "click",
+      "locator": {
+        "css": "#REPLACE_WITH_IRD_SIGN_AND_SUBMIT_BUTTON"
+      }
+    }
+  ],
+  "instrument_reference": {
+    "css": "#REPLACE_INSTRUMENT_REFERENCE"
+  },
+  "certificate_number": {
+    "css": "#REPLACE_CERTIFICATE_NUMBER"
+  },
+  "certificate_download": {
+    "role": "button",
+    "name": "Download Stamp Certificate"
+  },
+  "payment_wait_ms": 1800000
+}
