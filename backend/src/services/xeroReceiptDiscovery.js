@@ -1,0 +1,141 @@
+const { normal } = require('../utils/xeroStatementIdentity');
+const { createHash } = require('node:crypto');
+const switchboard = require('./switchboardPaymentSlips');
+const slips = require('./xeroPaymentSlips');
+const vision = require('./visionClient');
+
+const uid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const dayMs = 86400000;
+const textCache = new Map();
+
+function email(value) {
+  return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim()) ? value.trim().toLowerCase() : '';
+}
+function phone(value, currency) {
+  const digits = typeof value === 'string' ? value.replace(/[\s().+-]/g,'').replace(/^00/,'') : '';
+  if (!/^\d{8,15}$/.test(digits)) return '';
+  return currency === 'HKD' && digits.length === 8 ? '852'+digits : digits;
+}
+
+async function contactsFor(pool, org, candidates) {
+  const ids = candidates.filter(c=>c.kind==='invoice' &&
+    ['name','name_and_reference','reference','property_unit','partial_name','partial_name_and_reference',
+      'remittance_name','remittance_name_and_reference'].includes(c.match_basis)).map(c=>c.id);
+  if (!ids.length) return [];
+  const [contacts] = await pool.execute(`SELECT DISTINCT CAST(t.id AS CHAR) AS id,t.email,t.secondary_email,t.phone
+    FROM invoice i JOIN tenant t ON t.id=i.tenant_id AND t.org_id=i.org_id AND t.deleted_at IS NULL
+    WHERE i.org_id=? AND i.id IN (${ids.map(()=>'?').join(',')}) AND i.deleted_at IS NULL LIMIT 2`,[org,...ids]);
+  if (contacts.length !== 1) return [];
+  const [contact] = contacts;
+  // Linked sessions can be joined to this org only through the verified tenant record.
+  const [sessions] = await pool.execute(`SELECT DISTINCT s.external_conversation_id
+    FROM chat_session s WHERE s.contact_id=? AND s.channel IN ('email','whatsapp')
+    AND s.external_conversation_id IS NOT NULL ORDER BY s.external_conversation_id LIMIT 5`,[contact.id]);
+  return [{...contact,threads:sessions.map(s=>s.external_conversation_id).filter(id=>uid.test(id||''))}];
+}
+
+function matchingSender(item, contact, currency) {
+  const emails = [contact.email,contact.secondary_email].map(email).filter(Boolean);
+  const contactPhone = phone(contact.phone,currency);
+  const sender = item.channel === 'email' ? email(item.sender_email) : phone(item.sender_phone,currency);
+  const expected = item.channel === 'email' ? emails : contactPhone ? [contactPhone] : [];
+  if (sender && expected.length) return expected.includes(sender);
+  return contact.threads.includes(item.conversation_id);
+}
+
+async function ocrText(org, file, signal, ocr = vision) {
+  const bytes = file.buffer;
+  if (!Buffer.isBuffer(bytes) || bytes.length < 8 || bytes.length > slips.MAX_BYTES) throw Error('Unsupported receipt size.');
+  const [mime] = slips.fileType(bytes);
+  if (mime !== file.mimetype) throw Error('Receipt content differs from its media type.');
+  const key = org+':'+createHash('sha256').update(bytes).digest('hex');
+  const cached = textCache.get(key);
+  if (cached && cached.expires > Date.now()) return cached.text;
+  const text = String(await (mime==='application/pdf' ? ocr.extractPdfText(bytes,signal) : ocr.extractText(bytes,signal)) || '')
+    .trim().slice(0,12000);
+  textCache.delete(key);
+  textCache.set(key,{text,expires:Date.now()+10*60000});
+  if (textCache.size > 150) textCache.delete(textCache.keys().next().value);
+  return text;
+}
+
+function agreesWithBank(extracted, statement) {
+  if (extracted.currency !== statement.currency || extracted.amount_minor !== statement.amount_minor) return false;
+  const transfer = Date.parse(extracted.transfer_date), bank = Date.parse(statement.date);
+  return Number.isFinite(transfer) && Math.abs(transfer-bank) <= 7*dayMs;
+}
+
+async function discover(pool, org, statement, leads, deps = {}) {
+  const [contact] = await (deps.contactsFor || contactsFor)(pool,org,leads);
+  if (!contact || (!contact.threads.length && !email(contact.email) && !email(contact.secondary_email) && !phone(contact.phone,statement.currency))) {
+    return {status:'no_contact',items:[]};
+  }
+  const signal = deps.signal || AbortSignal.timeout(8500);
+  const fetchList = deps.list || switchboard.list;
+  const download = deps.download || switchboard.download;
+  const bank = Date.parse(statement.date);
+  const matches = new Map();
+  let limited = false;
+  const collect = items => {
+    for (const item of items) {
+      if (!matchingSender(item,contact,statement.currency) ||
+          Math.abs(Math.floor(Date.parse(item.received_at)/dayMs)-bank/dayMs)>7) continue;
+      matches.set(item.message_id+':'+item.attachment_id,item);
+    }
+  };
+  try {
+    // Known threads avoid scanning the broad date listing when they supply evidence.
+    const targeted = await Promise.allSettled(contact.threads.slice(0,3).map(conversationId =>
+      fetchList(org,{conversationId,includeSender:true,signal})));
+    for (const result of targeted) {
+      if (result.status === 'fulfilled') collect(result.value.items);
+      if (result.status === 'rejected' || result.value.truncated) limited = true;
+    }
+    if (contact.threads.length > 3) limited = true;
+    if (matches.size < 3) {
+      const emails = [...new Set([contact.email,contact.secondary_email].map(email).filter(Boolean))];
+      const number = phone(contact.phone,statement.currency);
+      const selectors = [...emails.map(senderEmail=>({senderEmail})), ...(number ? [{senderPhone:number}] : [])];
+      const scoped = await Promise.allSettled(selectors.map(selector=>
+        fetchList(org,{date:statement.date,includeSender:true,signal,...selector})));
+      for (const result of scoped) {
+        if (result.status === 'fulfilled') collect(result.value.items);
+        if (result.status === 'rejected' || result.value.truncated) limited = true;
+      }
+      // Older Switchboard installations reject the new sender filters.
+      // Fall back to the bounded date list and apply the same filters locally.
+      if (scoped.some(result=>result.status==='rejected' && result.reason?.status===400)) {
+        let cursor;
+        for (let page=0; page<6 && !signal.aborted; page++) {
+          const data = await fetchList(org,{date:statement.date,cursor,includeSender:true,signal});
+          collect(data.items);
+          cursor = data.next_cursor;
+          if (!cursor || matches.size >= 3) break;
+        }
+      }
+      if (scoped.length && !matches.size && !targeted.some(result=>result.status==='fulfilled') &&
+          scoped.every(result=>result.status==='rejected' && result.reason?.status!==400)) {
+        return {status:'unavailable',items:[]};
+      }
+    }
+  } catch {
+    if (!matches.size) return {status:'unavailable',items:[]};
+    limited = true;
+  }
+  const nearby = [...matches.values()].sort((a,b)=>Math.abs(Date.parse(a.received_at)-bank)-Math.abs(Date.parse(b.received_at)-bank));
+  limited ||= signal.aborted || nearby.length > 3;
+  const results = await Promise.allSettled(nearby.slice(0,3).map(async item => {
+    signal.throwIfAborted();
+    const {file} = await download(org,item.message_id,item.attachment_id,undefined,signal);
+    const extracted = slips.suggestions(await ocrText(org,file,signal,deps.ocr));
+    if (!agreesWithBank(extracted,statement)) return null;
+    const {sender_email,sender_phone,...source} = item;
+    const reference = normal(statement.reference);
+    return {...source, ...extracted, reference_match: reference.length >= 6 && normal(extracted.transfer_reference) === reference};
+  }));
+  const items = results.flatMap(r=>r.status==='fulfilled' && r.value ? [r.value] : []);
+  limited ||= results.some(r=>r.status==='rejected');
+  return {status:limited ? 'limited' : 'complete',items};
+}
+
+module.exports = { discover, ocrText };

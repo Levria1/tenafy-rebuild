@@ -15,11 +15,7 @@ async function previewAllocation(pool, orgId, body, options = {}) {
   const account = browser.normalizeAccountId(body.xero_account_id);
   const slug = browser.slug(body.ui_org_slug);
   const mapping = await browser.resolveMapping(pool,orgId,slug,account,statement,options);
-  const bank = mapping.bank_account_id != null;
-  const propertyScope = bank ? 'p.bank_account_id=?' : `EXISTS (
-    SELECT 1 FROM accounting prior WHERE prior.org_id=p.org_id AND prior.property_id=p.id
-    AND prior.deleted_at IS NULL AND prior.account_setting_id=? AND UPPER(TRIM(prior.currency_type))=?)`;
-  const scopeValues = bank ? [mapping.bank_account_id] : [mapping.account_setting_id,statement.currency];
+  const propertyScope = browser.propertyScopeFor(mapping,statement);
   const [rows] = await pool.execute(`
     SELECT i.id,i.invoice_code,i.amount,t.first_name,t.middle_name,t.last_name,t.company_name,t.type,
       p.display_name AS property_name,u.name AS unit_name,
@@ -31,7 +27,7 @@ async function previewAllocation(pool, orgId, body, options = {}) {
         WHERE al.invoice_code=i.invoice_code AND al.deleted_at IS NULL
           AND NULLIF(TRIM(a.currency_type),'') IS NULL) AS legacy_currency_labels
     FROM invoice i
-    JOIN property p ON p.id=i.property_id AND p.org_id=i.org_id AND p.deleted_at IS NULL AND ${propertyScope}
+    JOIN property p ON p.id=i.property_id AND p.org_id=i.org_id AND p.deleted_at IS NULL AND ${propertyScope.sql}
     LEFT JOIN tenant t ON t.id=i.tenant_id AND t.org_id=i.org_id AND t.deleted_at IS NULL
     LEFT JOIN unit u ON u.id=i.unit_id AND u.property_id=p.id AND u.deleted_at IS NULL
     WHERE i.org_id=? AND i.deleted_at IS NULL AND i.status IN (0,2)
@@ -41,7 +37,7 @@ async function previewAllocation(pool, orgId, body, options = {}) {
         WHERE al.invoice_code=i.invoice_code AND al.deleted_at IS NULL
           AND (a.currency_id IS NULL OR a.currency_id<>i.currency_id
             OR (NULLIF(TRIM(a.currency_type),'') IS NOT NULL AND UPPER(TRIM(a.currency_type))<>?)))
-    LIMIT 2`,[...scopeValues,orgId,mapping.currency_id,statement.direction==='received'?0:1,code.toUpperCase(),statement.currency]);
+    LIMIT 2`,[...propertyScope.params,orgId,mapping.currency_id,statement.direction==='received'?0:1,code.toUpperCase(),statement.currency]);
   if (rows.length !== 1) fail('No unique open invoice with that reference in this bank and currency.',404);
   const invoice = rows[0];
   const outstanding = browser.decimalMinor(invoice.outstanding,statement.digits);
@@ -98,6 +94,7 @@ async function prepare(pool,orgId,body,options={}) {
     return {identity:current.identity,expires_at:current.expires_at,path:'find_and_match',candidate,
       reference:candidate.transaction_code||'',xero_transaction_id:candidate.xero_transaction_id,financial_writes:false};
   }
+  if (candidate.match_basis === 'property_unit') fail('Confirm the payer in Xero before using this property and unit lead.');
   if (candidate.outstanding_minor !== current.identity.statement.amount_minor) {
     fail('The invoice balance differs from this bank line. Review the allocation before using Xero.');
   }

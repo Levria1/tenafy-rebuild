@@ -153,3 +153,28 @@ test('HTTP lookup enforces staff authentication/permission and never trusts a re
   assert.equal(blockedBeforeAuth, true);
   assert.ok(resolvedPools - beforeBurst < 121, 'IP limiter must stop the burst before auth resolves an org pool');
 });
+
+test('all-property incoming scope still requires identifying evidence and suppresses duplicate unit leads', async () => {
+  const mapping = {all_properties_incoming:true,bank_account_id:'10',currency_id:'30',account_setting_id:'20'};
+  const run = async (statement, rows = []) => {
+    const inputRow = service.validateStatement({...input().statement,...statement});
+    const calls = [];
+    const pool = { execute: async (sql,params) => { calls.push({sql,params}); return [rows]; } };
+    const invoices = await service.sourcesFor(mapping,inputRow).fetchInvoices(pool,'1',inputRow);
+    return {calls,invoices};
+  };
+  const sample = {id:'100',invoice_code:'TRIV35721',amount:'13800',outstanding:'13800'};
+  assert.equal((await run({}, [sample])).calls.length,0,'Wise never uses an amount alone');
+  const named = await run({payee:'Sample Tenant'},[sample]);
+  assert.equal(named.invoices.length,1);
+  assert.match(named.calls[0].sql,/p\.deleted_at IS NULL AND 1=1/);
+  assert.ok(named.calls[0].params.includes('1') && named.calls[0].params.includes('30'));
+  const spent = await run({direction:'spent',payee:'Sample Tenant'},[sample]);
+  assert.match(spent.calls[0].sql,/AND p\.bank_account_id=\?/);
+  const note = {identity_incomplete:true, description:'December rent - Mercer 5B'};
+  const unit = await run(note,[sample]);
+  assert.equal(unit.invoices[0]._property_unit,true);
+  assert.match(unit.calls[0].sql,/HAVING outstanding=\?.*LIMIT 2/);
+  assert.deepEqual(unit.calls[0].params.slice(-3),['Mercer','5B','13800.00']);
+  assert.deepEqual((await run(note,[sample,{...sample,id:'101'}])).invoices,[]);
+});

@@ -241,3 +241,33 @@ node --test test/xeroBrowserLookup.test.js test/paymentMatchService.test.js test
 STAMP_TEST_SOCKET=/tmp/tenafy-pr18-mysql/mysql.sock node --test test/xeroBrowserMysql.test.js
 npm test
 ```
+
+### Wise receiving account
+
+An organisation that accepts incoming payments for all properties through one
+Xero bank account can set `XERO_BROWSER_ALL_PROPERTIES_INCOMING=<org-id>:<normalised-xero-account-id>`
+in the Tenafy backend environment. Use the account ID from the verified bank
+catalogue, in lowercase without hyphens. For Tane Residence this is **Tane Wise
+Account**. Deploy and restart the Tenafy backend using the existing release
+process after approval. No schema migration is required for this setting.
+
+The normal organisation, Xero connection, bank and currency checks still apply.
+Only incoming invoice searches and explicit allocation previews use the broader
+property scope. Existing property bank accounts and Xero ledger mappings keep
+their current values. Invoices require payer or reference evidence, or an exact
+property and unit with a unique open rental balance for staff review.
+
+### Automatic receipt discovery
+
+Helper 0.5.9 requests this on **Find all matches**. It uses the existing
+Switchboard integration key and Accounting Create access. It checks eligible
+one-to-one WhatsApp and email attachments around the bank date using a known
+conversation or exact tenant email/phone. Deploy the Switchboard sender
+filter to search a contact before pagination. Older Switchboard versions
+fall back to a bounded date-list scan and report limited coverage.
+
+Tenafy OCRs up to three likely files per statement and shows exact amount and
+currency agreements with a transfer date within seven days. OCR text is cached
+briefly in memory and the original is imported into the existing receipt store
+when a staff member opens the proposal for review. The staff member verifies the
+receipt and decides whether to attach it in Xero.
