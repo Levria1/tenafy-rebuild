@@ -57,11 +57,11 @@ function isUnavailable(err) {
   return !!(err && (err.unavailable || err.code === OCR_UNAVAILABLE));
 }
 
-function postJson(urlStr, body) {
+function postJson(urlStr, body, signal) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
     const req = https.request({
-      method: 'POST',
+      signal, method: 'POST',
       hostname: u.hostname,
       port: 443,
       path: u.pathname + u.search,
@@ -98,7 +98,7 @@ function postJson(urlStr, body) {
  * @returns {Promise<string>}   OCR text, newline-separated. Empty string if no
  *                              text was detected.
  */
-async function extractText(imageBuffer) {
+async function extractText(imageBuffer, signal) {
   const apiKey = process.env.GOOGLE_VISION_API_KEY;
   if (!apiKey) throw markUnavailable(new Error('GOOGLE_VISION_API_KEY not configured'));
   if (!imageBuffer || !imageBuffer.length) throw new Error('Empty image buffer');
@@ -114,7 +114,7 @@ async function extractText(imageBuffer) {
 
   let resp;
   try {
-    resp = await postJson(url, body);
+    resp = await postJson(url, body, signal);
   } catch (err) {
     throw classify(err);
   }
@@ -128,7 +128,7 @@ async function extractText(imageBuffer) {
   return (r.fullTextAnnotation && r.fullTextAnnotation.text) || '';
 }
 
-async function extractPdfText(buffer) {
+async function extractPdfText(buffer, signal) {
   const apiKey = process.env.GOOGLE_VISION_API_KEY;
   if (!apiKey) throw markUnavailable(new Error('GOOGLE_VISION_API_KEY not configured'));
   const url = `https://vision.googleapis.com/v1/files:annotate?key=${encodeURIComponent(apiKey)}`;
@@ -136,7 +136,7 @@ async function extractPdfText(buffer) {
     const result = await postJson(url, { requests: [{
       inputConfig: { content: buffer.toString('base64'), mimeType: 'application/pdf' },
       features: [{ type: 'DOCUMENT_TEXT_DETECTION' }],
-    }] });
+    }] }, signal);
     const file = result.responses?.[0];
     if (!file || file.error || file.responses?.some(page => page.error)) throw new Error('PDF OCR failed');
     // Online file OCR reads at most the first five pages. Staff verify the fields.

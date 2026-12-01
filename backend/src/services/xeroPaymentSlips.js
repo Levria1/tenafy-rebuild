@@ -136,4 +136,4 @@ async function approve(pool, org, user, id, mapping, statement, invoiceId) {
   return original(pool,org,id);
 }
 
-module.exports = { MAX_BYTES, importSlip, getSlip, verify, candidates, original, approve, suggestions };
+module.exports = { MAX_BYTES, fileType, importSlip, getSlip, verify, candidates, original, approve, suggestions };

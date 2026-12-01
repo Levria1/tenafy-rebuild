@@ -1,11 +1,12 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const multer = require('multer');
-const { authenticate, requirePermission, requireSuperAdmin } = require('../middleware/auth');
+const { authenticate, requirePermission, requireSuperAdmin, isSuperAdmin } = require('../middleware/auth');
 const { logActivity } = require('../utils/activityLog');
 const service = require('../services/xeroBrowserLookup');
 const slips = require('../services/xeroPaymentSlips');
 const switchboardSlips = require('../services/switchboardPaymentSlips');
+const receiptDiscovery = require('../services/xeroReceiptDiscovery');
 const fillReview = require('../services/xeroFillReview');
 const { getCatalog } = require('../services/xeroBankCatalog');
 const { resolveHistoryScope } = require('../services/switchboardHistorySearch');
@@ -123,7 +124,14 @@ router.post('/preview-allocation', reviewLimiter, async (req,res) => {
 router.post('/lookup', async (req, res) => {
   try {
     // org_id and bank/currency IDs in a browser payload never select scope.
-    const result = await service.lookup(req.pool, String(req.user.orgId), req.body, {
+    const org = String(req.user.orgId);
+    const canDiscover = isSuperAdmin(req) || req.user.permissions?.some(permission=>['*','LANDLORD/ACCOUNTING_CREATE'].includes(permission));
+    const result = await service.lookup(req.pool, org, req.body, {
+      ...(req.body?.discover_receipts === true ? {
+        discoverReceipts: (statement, leads) => canDiscover
+          ? receiptDiscovery.discover(req.pool,org,statement,leads)
+          : Promise.resolve({status:'permission_required',items:[]}),
+      } : {}),
       getHistoryScope: () => resolveHistoryScope(req.pool, String(req.user.orgId), getMasterPool()),
       findSlips: (mapping, statement) => slips.candidates(req.pool, String(req.user.orgId), mapping, statement),
     });
@@ -157,6 +165,9 @@ router.post('/slips/switchboard/import', slipWrite, async (req,res) => {
     const data = await slips.importSlip(req.pool,org,req.user.id,file,{
       source_channel:info.channel,
       source_reference:'switchboard:'+ [info.message_id,info.attachment_id,info.conversation_id].filter(Boolean).join('/'),
+    }, {
+      extractPdfText: () => receiptDiscovery.ocrText(org,file),
+      extractText: () => receiptDiscovery.ocrText(org,file),
     });
     res.json({ code:200,data });
   } catch (err) { error(res,err); }
@@ -212,7 +223,7 @@ router.post('/slips/:id/approve', slipWrite, async (req,res) => {
         return res.status(400).json({ code:400,message:'Invalid invoice.' });
       }
       const invoices = await service.sourcesFor(mapping,statement).fetchInvoices(req.pool,org,statement);
-      if (!invoices.some(invoice=>invoice.id===invoiceId)) {
+      if (!invoices.some(invoice=>invoice.id===invoiceId && !invoice._property_unit)) {
         return res.status(409).json({ code:409,message:'That invoice is no longer a verified lead for this bank line.' });
       }
     }
