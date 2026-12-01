@@ -48,3 +48,15 @@ test('receipt discovery starts with linked threads, rejects another email sender
   assert.deepEqual(result,{status:'limited',items:[]});
   assert.deepEqual(await discover(null,'2',statement,[],{contactsFor:async()=>[]}),{status:'no_contact',items:[]});
 });
+
+test('a sender-scoped Wise receipt with an exact amount can be reviewed when OCR leaves the date blank', async () => {
+  const result = await discover(null,'wise-fixture',statement,[],{
+    contactsFor:async()=>[{email:'payer@example.test',threads:[]}],
+    list:async()=>({items:[item('wise-file','payer@example.test')]}),
+    download:async()=>({file}),
+    ocr:{extractText:async()=> '15,000 HKD\nYou sent 15,000 HKD to Test Recipient.'},
+  });
+  assert.equal(result.items.length,1);
+  assert.equal(result.items[0].transfer_date,null);
+  assert.equal(result.items[0].amount_minor,1500000);
+});

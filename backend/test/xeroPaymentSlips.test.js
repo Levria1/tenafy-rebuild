@@ -13,6 +13,11 @@ test('OCR offers values only when the amount and currency are unambiguous', () =
   assert.equal(result.transfer_reference,'TEST-1234');
   assert.equal(slips.suggestions('Amount: 10,636.00').amount_minor,null);
   assert.equal(slips.suggestions('Amount: HKD 995\nAmount paid: HKD 1000').amount_minor,null);
+  assert.equal(slips.suggestions('15,000 HKD\nYou sent 15,000 HKD to Test Recipient.').amount_minor,1500000);
+  assert.equal(slips.suggestions('2,000 USD\nWe sent 15,000 HKD to Test Recipient.').amount_minor,1500000);
+  assert.equal(slips.suggestions('2,000 USD\nWe sent 15,000 HKD to Test Recipient.').currency,'HKD');
+  assert.equal(slips.suggestions('15,000 HKD').amount_minor,null);
+  assert.equal(slips.suggestions('Amount paid: HKD 9999\nYou sent 15,000 HKD to Test Recipient.').amount_minor,null);
 });
 
 const socket = process.env.STAMP_TEST_SOCKET;

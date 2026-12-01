@@ -32,15 +32,25 @@ function suggestions(text) {
     const matches = [...new Set([...text.matchAll(regex)].map(match => match[1].trim()))];
     return matches.length === 1 ? matches[0] : null;
   };
-  const currency = unique(/\b(HKD|USD|EUR|GBP|SGD|JPY|CNY|AUD|CAD|CHF|NZD)\b/gi)?.toUpperCase() || null;
-  const rawAmount = unique(/^\s*(?:transfer amount|payment amount|amount paid|amount)\s*[:：]?\s*(?:[A-Z]{3}|HK\$|\$)?\s*([0-9][0-9,.]*)\s*(?:[A-Z]{3})?\s*$/gim);
+  const statedCurrency = unique(/\b(HKD|USD|EUR|GBP|SGD|JPY|CNY|AUD|CAD|CHF|NZD)\b/gi)?.toUpperCase() || null;
+  const labelled = [...text.matchAll(/^[ \t]*(?:transfer amount|payment amount|amount paid|amount)[ \t]*[:：]?[ \t]*(?:[A-Z]{3}|HK\$|\$)?[ \t]*([0-9][0-9,.]*)[ \t]*(?:[A-Z]{3})?[ \t]*$/gim)];
+  // Wise's payment receipt repeats the amount in a sentence, for example
+  // "We sent 15,000 HKD to ...". The label prevents unrelated totals matching.
+  const wise = [...text.matchAll(/^[ \t]*(?:we|you) sent[ \t]+([0-9][0-9,.]*)[ \t]+([A-Z]{3})[ \t]+to[ \t]+\S/gim)];
+  const sentCurrencies = new Set(wise.map(match=>match[2].toUpperCase()));
+  const currency = wise.length ? (sentCurrencies.size === 1 ? [...sentCurrencies][0] : null) : statedCurrency;
+  const amountValues = [...new Set([...labelled,...wise].map(match=>match[1].replaceAll(',','')))];
+  const candidates = [...labelled,...wise];
+  const rawAmount = amountValues.length === 1 &&
+    candidates.every(match=>/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(match[1])) ? amountValues[0] : null;
+  const wiseAmount = wise.length > 0 && wise.every(match=>match[2].toUpperCase()===currency);
   const date = unique(/^\s*(?:transfer date|payment date|transaction date|date)\s*[:：]?\s*(\d{4}-\d{2}-\d{2})\s*$/gim);
   let amount = null;
   if (currency && rawAmount && /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(rawAmount)) {
     try { amount = decimalMinor(rawAmount.replaceAll(',', ''), currencyDigits(currency)); } catch { /* Manual review. */ }
   }
   return {
-    currency, amount_minor: amount, transfer_date: validDate(date) ? date : null,
+    currency, amount_minor: amount, ...(wiseAmount && amount ? {amount_source:'wise_receipt'} : {}), transfer_date: validDate(date) ? date : null,
     payer: clean(unique(/^\s*(?:payer|sender|remitter)\s*[:：]\s*([^\r\n]+)$/gim), 180) || null,
     transfer_reference: clean(unique(/^\s*(?:transaction reference|transfer reference|reference)\s*[:：]\s*([^\r\n]+)$/gim), 180) || null,
   };

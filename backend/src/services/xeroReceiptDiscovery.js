@@ -61,6 +61,7 @@ async function ocrText(org, file, signal, ocr = vision) {
 
 function agreesWithBank(extracted, statement) {
   if (extracted.currency !== statement.currency || extracted.amount_minor !== statement.amount_minor) return false;
+  if (!extracted.transfer_date) return extracted.amount_source === 'wise_receipt';
   const transfer = Date.parse(extracted.transfer_date), bank = Date.parse(statement.date);
   return Number.isFinite(transfer) && Math.abs(transfer-bank) <= 7*dayMs;
 }
