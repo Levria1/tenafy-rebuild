@@ -122,4 +122,6 @@ test('dated Xero transfer references reach rent descriptions once and partial na
   statement.description='Transfer description';
   statement.reference='NB1234567890(20NOV26)';
   assert.equal((await invoke()).fields.description,'INV1 November rent\nTransfer description');
+  value.candidates[0].match_basis='wise_short_name';
+  assert.equal((await invoke()).identity_verified,false);
 });

@@ -178,3 +178,25 @@ test('all-property incoming scope still requires identifying evidence and suppre
   assert.deepEqual(unit.calls[0].params.slice(-3),['Mercer','5B','13800.00']);
   assert.deepEqual((await run(note,[sample,{...sample,id:'101'}])).invoices,[]);
 });
+
+test('Wise split first name fallback uses only a confirmed rent reference and a unique exact unit and balance', async () => {
+  const mapping = {all_properties_incoming:true,bank_account_id:'10',currency_id:'30',account_setting_id:'20'};
+  const accountNote = 'December rent - Mercer 5B';
+  const body = {payee:'Sample Tenant',reference:accountNote,description:'Received money from Sample Tenant with reference '+accountNote};
+  const invoice = {id:'100',invoice_code:'TRIV35721',amount:'13800',outstanding:'13800',first_name:'Sample Middle',last_name:'Tenant'};
+  const execute = async (change={},fallback=[invoice],map=mapping) => {
+    const statement=service.validateStatement({...input().statement,...body,...change});
+    const calls=[];
+    const pool={execute:async (sql,params)=>{calls.push({sql,params});return [calls.length===2?fallback:[]];}};
+    return {rows:await service.sourcesFor(map,statement).fetchInvoices(pool,'1',statement),calls};
+  };
+  const one=await execute();
+  assert.equal(one.rows[0]._wise_short_name,true);
+  assert.ok(one.calls[0].params.includes('Mercer'),'The exact-name query must still use the stated unit.');
+  assert.deepEqual(one.calls[1].params.slice(-5),['Mercer','5B','Sample','Tenant','13800.00']);
+  assert.match(one.calls[1].sql,/HAVING outstanding=\?/);
+  assert.deepEqual((await execute({},[invoice,{...invoice,id:'101'}])).rows,[]);
+  assert.equal((await execute({description:'Received money from Other Payer with reference '+accountNote})).calls.length,1);
+  assert.equal((await execute({reference:'Rent - Another 5B'})).calls.length,1);
+  assert.equal((await execute({},[invoice],{...mapping,all_properties_incoming:false})).calls.length,1);
+});

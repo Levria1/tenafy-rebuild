@@ -99,6 +99,18 @@ function rentUnitHint(description) {
   return match ? [match[1].trim(),match[2]] : null;
 }
 
+function wiseShortNameHint(policy, statement) {
+  if (policy.mode !== 'name' || !policy.payee || !statement.reference) return null;
+  const hint = rentUnitHint(statement.reference);
+  const description = /^received money from (.+?) with reference (.+)$/iu.exec(statement.description.replace(/\s+/g,' '));
+  const words = policy.payee.trim().split(/\s+/);
+  if (!hint || !description || words.length !== 2 ||
+      description[1].toLowerCase() !== policy.payee.toLowerCase() ||
+      description[2].toLowerCase() !== statement.reference.replace(/\s+/g,' ').toLowerCase()) return null;
+  if (words.some(word => !/^\p{L}[\p{L}\p{M}'’-]+$/u.test(word))) return null;
+  return [...hint,...words];
+}
+
 function sourcesFor(mapping, statement) {
   const { bank_account_id: bank, account_setting_id: account, currency_id: currency } = mapping;
   const wide = mapping.all_properties_incoming && statement.direction === 'received';
@@ -115,12 +127,13 @@ function sourcesFor(mapping, statement) {
         ['identity_unreadable','amount_only'].includes(policy.mode) && rentUnitHint(statement.description);
       // An account that accepts every property must never produce amount-only invoice leads.
       if (wide && policy.mode === 'amount_only' && !hint) return [];
-      const gate = hint ? {sql:'LOWER(TRIM(p.display_name))=LOWER(?) AND LOWER(TRIM(u.name))=LOWER(?) AND LOWER(c.name) REGEXP \'(^|[[:space:]])rent(al)?([[:space:]]|$)\'',params:hint}
-        : identity.identitySql(policy,{
+      const unitSql = "LOWER(TRIM(p.display_name))=LOWER(?) AND LOWER(TRIM(u.name))=LOWER(?) AND LOWER(c.name) REGEXP '(^|[[:space:]])rent(al)?([[:space:]]|$)'";
+      const gate = hint ? {sql:unitSql,params:hint} : identity.identitySql(policy,{
         names, references:['i.invoice_code'],
         partialName:"CASE WHEN COALESCE(t.type,0)<>1 THEN CONCAT_WS(' ',t.first_name,t.middle_name,t.last_name) END",
       });
-      const [rows] = await pool.execute(`SELECT i.id, i.invoice_code, i.amount, i.amount-${paid} AS outstanding,
+      const load = async (filter, unique) => {
+        const [rows] = await pool.execute(`SELECT i.id, i.invoice_code, i.amount, i.amount-${paid} AS outstanding,
         DATE_FORMAT(i.due_on,'%Y-%m-%d') AS due_on, DATEDIFF(i.due_on,?) AS days_from_date,
         t.first_name,t.middle_name,t.last_name,t.company_name,t.type, u.name AS unit_name,
         p.display_name AS property_name, c.name AS category
@@ -136,11 +149,23 @@ function sourcesFor(mapping, statement) {
             WHERE other_line.invoice_code=i.invoice_code AND other_line.deleted_at IS NULL
               AND (other_payment.currency_id IS NULL OR other_payment.currency_id<>i.currency_id
                 OR other_payment.currency_type IS NULL OR UPPER(TRIM(other_payment.currency_type))<>?))
-          AND ${gate.sql}
-        HAVING outstanding${hint ? '=' : '>='}? ORDER BY ABS(days_from_date),i.id LIMIT ${hint ? 2 : 10}`,
-      [row.date, ...property.params, orgId, currency, row.direction === 'received' ? 0 : 1, statement.amount, statement.currency, ...gate.params, statement.amount]);
-      if (hint && rows.length !== 1) return [];
-      return rows.map(r => ({ ...(hint ? {_property_unit:true} : {}), _identity_names:identity.candidateNames(r), _identity_company:Number(r.type)===1, id: String(r.id), code: r.invoice_code, amount: Number(r.amount),
+          AND ${filter.sql}
+        HAVING outstanding${unique ? '=' : '>='}? ORDER BY ABS(days_from_date),i.id LIMIT ${unique ? 2 : 10}`,
+        [row.date, ...property.params, orgId, currency, row.direction === 'received' ? 0 : 1,
+          statement.amount, statement.currency, ...filter.params, statement.amount]);
+        return unique && rows.length !== 1 ? [] : rows;
+      };
+      const wise = wide && wiseShortNameHint(policy,statement);
+      const matchingGate = wise ? {sql:`(${gate.sql}) AND ${unitSql}`,params:[...gate.params,...wise.slice(0,2)]} : gate;
+      let rows = await load(matchingGate,Boolean(hint));
+      const short = !rows.length && wise;
+      if (short) rows = await load({
+        sql:`${unitSql} AND COALESCE(t.type,0)<>1 AND TRIM(t.first_name) REGEXP '[[:space:]]'
+          AND LOWER(SUBSTRING_INDEX(REGEXP_REPLACE(TRIM(t.first_name),'[[:space:]]+',' '),' ',1))=LOWER(?)
+          AND LOWER(TRIM(t.last_name))=LOWER(?)`,
+        params:short,
+      },true);
+      return rows.map(r => ({ ...(hint ? {_property_unit:true} : {}), ...(short ? {_wise_short_name:true} : {}), _identity_names:identity.candidateNames(r), _identity_company:Number(r.type)===1, id: String(r.id), code: r.invoice_code, amount: Number(r.amount),
         outstanding_minor: decimalMinor(r.outstanding, statement.digits), due_on: r.due_on,
         tenant_name: personOrCompanyName(r) || null, unit_name: r.unit_name, property_name: r.property_name,
         category: r.category, days_from_date: r.days_from_date }));
@@ -220,10 +245,12 @@ async function lookup(pool, orgId, body, options = {}) {
     ...trace.invoices.map(c => ({ ...c, kind: 'invoice', review_path: 'create_review' })),
     ...trace.leases.map(c => ({ ...c, kind: 'lease', review_path: 'staff_review' })),
     ...trace.accounting.map(c => ({ ...c, kind: 'accounting', review_path: c.xero_transaction_id ? 'find_and_match_review' : 'staff_review' })),
-  ].filter(c=>c._property_unit || identity.matchesCandidate(policy,c)).map(c=>{
-    const {_identity_names,_identity_reference,_identity_company,_property_unit,...publicCandidate}=c;
+  ].filter(c=>c._property_unit || c._wise_short_name || identity.matchesCandidate(policy,c)).map(c=>{
+    const {_identity_names,_identity_reference,_identity_company,_property_unit,_wise_short_name,...publicCandidate}=c;
     if (_property_unit) return {...publicCandidate,match_basis:'property_unit', review_path:'staff_review',
       reasons:['exact property and unit, with one open invoice at this balance; confirm payer']};
+    if (_wise_short_name) return {...publicCandidate,match_basis:'wise_short_name',
+      reasons:['Wise sender given name and surname match the tenant, with one open rental invoice for this unit and balance; confirm payer']};
     const nameMatch = policy.payee ? identity.candidateNameMatch(policy,c) : null;
     const matchBasis = nameMatch === 'partial' ? (policy.references.length ? 'partial_name_and_reference' : 'partial_name')
       : nameMatch === 'remittance' ? (policy.references.length ? 'remittance_name_and_reference' : 'remittance_name') : policy.mode;
