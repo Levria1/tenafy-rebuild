@@ -19,7 +19,7 @@ function phone(value, currency) {
 
 async function contactsFor(pool, org, candidates) {
   const ids = candidates.filter(c=>c.kind==='invoice' &&
-    ['name','name_and_reference','reference','property_unit','partial_name','partial_name_and_reference',
+    ['name','name_and_reference','reference','property_unit','wise_short_name','partial_name','partial_name_and_reference',
       'remittance_name','remittance_name_and_reference'].includes(c.match_basis)).map(c=>c.id);
   if (!ids.length) return [];
   const [contacts] = await pool.execute(`SELECT DISTINCT CAST(t.id AS CHAR) AS id,t.email,t.secondary_email,t.phone
@@ -61,6 +61,7 @@ async function ocrText(org, file, signal, ocr = vision) {
 
 function agreesWithBank(extracted, statement) {
   if (extracted.currency !== statement.currency || extracted.amount_minor !== statement.amount_minor) return false;
+  if (!extracted.transfer_date) return extracted.amount_source === 'wise_receipt';
   const transfer = Date.parse(extracted.transfer_date), bank = Date.parse(statement.date);
   return Number.isFinite(transfer) && Math.abs(transfer-bank) <= 7*dayMs;
 }
