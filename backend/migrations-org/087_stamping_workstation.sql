@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS stamping_job (
   id BIGINT NOT NULL PRIMARY KEY,
   org_id BIGINT NOT NULL,
   request_id BIGINT NOT NULL,
+  signed_file_id BIGINT NOT NULL,
   status VARCHAR(32) NOT NULL DEFAULT 'ready',
   version INT NOT NULL DEFAULT 1,
   source_hash CHAR(64) NOT NULL,
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS stamping_job (
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE KEY stamping_document (org_id, request_id),
+  UNIQUE KEY stamping_signed_file (org_id, signed_file_id),
   UNIQUE KEY stamping_instrument (org_id, instrument_reference),
   UNIQUE KEY stamping_certificate (org_id, certificate_number),
   KEY stamping_status (org_id, status)

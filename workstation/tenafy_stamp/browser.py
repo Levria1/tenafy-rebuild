@@ -6,13 +6,14 @@ import textwrap
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from time import monotonic
 from .security import HelperError, trusted_portal
 
 REQUIRED_REVIEW = {'signed_on', 'term.start', 'term.end', 'rent.amount',
                    'rent.field', 'duplicates', 'landlord.english_name', 'landlord.br_no',
                    'address', 'tenants.*.english_name', 'tenants.*.id_no',
                    'tenants.*.id_type', 'applicant_name', 'applicant_capacity'}
-ACTIONS = {'goto', 'click', 'fill', 'select', 'check', 'wait', 'upload_xml', 'repeat'}
+ACTIONS = {'goto', 'click', 'fill', 'select', 'radio', 'check', 'wait', 'upload_xml', 'repeat'}
 
 
 def validate_profile(profile: dict, *, testing: bool = False) -> None:
@@ -26,6 +27,8 @@ def validate_profile(profile: dict, *, testing: bool = False) -> None:
         raise HelperError('portal_review_checks_incomplete')
     if any(not profile.get(k) for k in ('amount_due', 'instrument_reference', 'certificate_number', 'certificate_download')):
         raise HelperError('portal_receipt_mapping_incomplete')
+    if profile.get('instrument_reference_stage', 'before_payment') not in ('before_payment', 'certificate'):
+        raise HelperError('invalid_instrument_reference_stage')
 
     def check_steps(steps, depth=0):
         if depth > 2 or not isinstance(steps, list) or len(steps) > 200:
@@ -52,6 +55,38 @@ def value_at(payload, path, local=None):
 
 
 def formatted(value, fmt=None):
+    if fmt == 'property_area':
+        if not isinstance(value, dict):
+            raise HelperError('property_area_required')
+        explicit = str(value.get('area_code') or value.get('area') or '').strip().casefold()
+        areas = {
+            'h': 'Hong Kong', 'hk': 'Hong Kong', 'hong kong': 'Hong Kong',
+            'hong kong island': 'Hong Kong', '香港': 'Hong Kong', '香港島': 'Hong Kong',
+            'k': 'Kowloon', 'kowloon': 'Kowloon', '九龍': 'Kowloon',
+            'n': 'New Territories', 'nt': 'New Territories',
+            'new territories': 'New Territories', '新界': 'New Territories',
+        }
+        if explicit:
+            if explicit not in areas:
+                raise HelperError('property_area_required')
+            return areas[explicit]
+        district = re.sub(r'\s+', ' ', str(value.get('district') or '').strip().casefold())
+        districts = {
+            'central and western': 'Hong Kong', 'wan chai': 'Hong Kong',
+            'eastern': 'Hong Kong', 'southern': 'Hong Kong',
+            'kowloon city': 'Kowloon', 'kwun tong': 'Kowloon',
+            'sham shui po': 'Kowloon', 'wong tai sin': 'Kowloon',
+            'yau tsim mong': 'Kowloon',
+            'islands': 'New Territories', 'kwai tsing': 'New Territories',
+            'north': 'New Territories', 'sai kung': 'New Territories',
+            'sha tin': 'New Territories', 'tai po': 'New Territories',
+            'tsuen wan': 'New Territories', 'tuen mun': 'New Territories',
+            'yuen long': 'New Territories',
+        }
+        result = areas.get(district) or districts.get(district)
+        if not result:
+            raise HelperError('property_area_required')
+        return result
     if fmt == 'count':
         return str(len(value))
     if fmt == 'dmy':
@@ -79,6 +114,8 @@ def money(text):
         raise HelperError('ird_amount_ambiguous')
     values = re.findall(r'\d[\d,]*(?:\.\d{1,2})?', text)
     if len(values) != 1:
+        raise HelperError('ird_amount_ambiguous')
+    if not re.fullmatch(r'(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?', values[0]):
         raise HelperError('ird_amount_ambiguous')
     return f'{Decimal(values[0].replace(",", "")):.2f}'
 
@@ -111,16 +148,44 @@ class BrowserRunner:
             if target is None:
                 raise HelperError('portal_frame_not_found')
         self.trusted(target)
+        return self.locate_within(target, spec, index)
+
+    def locate_within(self, target, spec, index):
+        if 'scope' in spec:
+            target = self.locate_within(target, spec['scope'], index)
         replace = lambda s: s.replace('{index}', str(index + 1)) if index is not None else s
         if 'role' in spec:
-            loc = target.get_by_role(spec['role'], name=replace(spec['name']), exact=spec.get('exact', True))
-        elif 'label' in spec:
-            loc = target.get_by_label(replace(spec['label']), exact=spec.get('exact', True))
-        elif 'css' in spec:
-            loc = target.locator(replace(spec['css']))
+            return target.get_by_role(spec['role'], name=replace(spec['name']), exact=spec.get('exact', True))
+        if 'label' in spec:
+            return target.get_by_label(replace(spec['label']), exact=spec.get('exact', True))
+        if 'css' in spec:
+            return target.locator(replace(spec['css']))
+        raise HelperError('invalid_portal_locator')
+
+    def step_value(self, step, local):
+        path = step.get('path')
+        if path in ('$tin', '$password'):
+            # The caller resolves the trusted page/frame before using this value.
+            value = self.creds[path[1:]]
+        elif path:
+            fallback = step.get('fallback_path')
+            try:
+                raw = value_at(self.payload, path, local)
+            except KeyError:
+                if not fallback:
+                    raise
+                raw = None
+            if not raw and fallback:
+                raw = value_at(self.payload, fallback, local)
+            value = formatted(raw, step.get('format'))
         else:
-            raise HelperError('invalid_portal_locator')
-        return loc
+            value = str(step.get('value', ''))
+        choices = step.get('map')
+        if choices:
+            if value not in choices:
+                raise HelperError('portal_option_not_mapped')
+            value = choices[value]
+        return value
 
     def read(self, spec, index=None):
         loc = self.locator(spec, index)
@@ -131,10 +196,12 @@ class BrowserRunner:
         if len(text) > 5000:
             raise HelperError('portal_value_too_long')
         if spec.get('pattern'):
-            matched = re.search(spec['pattern'], text)
-            if not matched:
+            matches = list(re.finditer(spec['pattern'], text))
+            if not matches:
                 raise HelperError('portal_value_not_found')
-            text = matched.group(1)
+            if len(matches) != 1:
+                raise HelperError('ambiguous_portal_control')
+            text = matches[0].group(1)
         return text.strip()
 
     def challenge(self):
@@ -169,30 +236,20 @@ class BrowserRunner:
             loc.wait_for(state='visible')
             if loc.count() != 1:
                 raise HelperError('ambiguous_portal_control')
+            if action == 'radio':
+                name = self.step_value(step, local)
+                loc = loc.get_by_role('radio', name=name, exact=True)
+                loc.wait_for(state='visible')
+                if loc.count() != 1:
+                    raise HelperError('ambiguous_portal_control')
+                loc.check()
+                continue
             if action == 'wait':
                 continue
             if action == 'click':
                 loc.click()
             elif action in ('fill', 'select'):
-                path = step.get('path')
-                if path in ('$tin', '$password'):
-                    # Credential fields never reach a non-government page/frame.
-                    v = self.creds[path[1:]]
-                else:
-                    if path:
-                        try:
-                            raw=value_at(self.payload,path,local)
-                        except KeyError:
-                            if not step.get('fallback_path'):
-                                raise
-                            raw=None
-                        if not raw and step.get('fallback_path'):
-                            raw=value_at(self.payload,step['fallback_path'],local)
-                        v=formatted(raw,step.get('format'))
-                    else:
-                        v=str(step.get('value',''))
-                if step.get('map'):
-                    v = step['map'][v]
+                v = self.step_value(step, local)
                 if action == 'fill':
                     loc.fill(v)
                 else:
@@ -218,9 +275,17 @@ class BrowserRunner:
                 expected = normalize(formatted(value_at(self.payload, concrete), check.get('format')))
                 if check.get('map'):
                     expected = normalize(check['map'][expected])
-                observed = normalize(self.read(check['locator'], i))
+                if 'parts' in check:
+                    text = check.get('separator', ' ').join(self.read(part, i) for part in check['parts'])
+                else:
+                    text = self.read(check['locator'], i)
+                observed = normalize(money(text) if check.get('observed_format') == 'money' else text)
                 if not expected or (expected not in observed if check.get('contains') else expected != observed):
                     raise HelperError('portal_review_does_not_match_contract')
+
+    def inspect_review(self):
+        self.verify_review()
+        return money(self.read(self.profile['amount_due']))
 
     def install_guard(self):
         selectors = self.profile['irreversible_selectors']
@@ -263,6 +328,45 @@ class BrowserRunner:
         self.page.wait_for_function('window.__tenafyStaffClicked === true', timeout=30*60*1000)
         self.page.locator('#tenafy-review-gate').evaluate('(e)=>e.remove()')
 
+    def record_instrument_reference(self):
+        instrument = reference(self.read(self.profile['instrument_reference']))
+        self.api.event('payment_pending', instrument_reference=instrument)
+        self.status = 'payment_pending'
+        return instrument
+
+    def retrieve_certificate(self, amount):
+        reference_on_certificate_page = self.profile.get('instrument_reference_stage') == 'certificate'
+        if not reference_on_certificate_page:
+            instrument = self.record_instrument_reference()
+            self.page.evaluate('window.__tenafyApproved = true')
+
+        # Staff operate the payment screens. If the instrument reference is only
+        # on the acknowledgement, keep the submission pending until it appears.
+        # The payment provider's transaction reference is a different identifier.
+        timeout = self.profile.get('payment_wait_ms', 30*60*1000)
+        deadline = monotonic() + timeout / 1000
+        self.page.wait_for_url(lambda url: trusted_portal(url, testing=self.testing), timeout=timeout)
+        download_control = self.locator(self.profile['certificate_download'])
+        download_control.wait_for(state='visible', timeout=max(1, int((deadline - monotonic()) * 1000)))
+        self.trusted()
+
+        if self.profile.get('amount_paid') and money(self.read(self.profile['amount_paid'])) != amount:
+            raise HelperError('ird_paid_amount_does_not_match_review')
+        if reference_on_certificate_page:
+            instrument = self.record_instrument_reference()
+        number = reference(self.read(self.profile['certificate_number']))
+        with self.page.expect_download(timeout=60000) as download_info:
+            download_control.click()
+        file = self.directory / 'certificate.pdf'
+        download_info.value.save_as(str(file))
+        if file.stat().st_size > 8*1024*1024:
+            raise HelperError('certificate_too_large')
+        certificate = file.read_bytes()
+        if not certificate.startswith(b'%PDF-'):
+            raise HelperError('invalid_certificate_file')
+        self.api.certificate(certificate, reference=instrument, number=number, amount=amount)
+        self.status = 'stamped'
+
     def run(self):
         try:
             self.page.set_default_timeout(self.profile.get('timeout_ms', 20000))
@@ -270,11 +374,12 @@ class BrowserRunner:
             self.trusted()
             self.install_guard()
             self.steps(self.profile['prepare_steps'])
-            self.verify_review()
-            amount = money(self.read(self.profile['amount_due']))
+            amount = self.inspect_review()
             self.api.event('review_ready', amount_due=amount)
             self.status = 'review_ready'
             self.await_staff_review(amount)
+            if self.inspect_review() != amount:
+                raise HelperError('ird_amount_changed_after_review')
             # Record uncertainty BEFORE any irreversible browser action. A network
             # failure here must never cause an automatic fresh filing or payment.
             self.api.event('submission_pending')
@@ -284,25 +389,8 @@ class BrowserRunner:
             # Navigation reloads the guard. The approved submission steps may
             # navigate; re-authorise only after the explicit staff gate above.
             self.steps(self.profile['submit_steps'])
-            irn = reference(self.read(self.profile['instrument_reference']))
-            self.page.evaluate('window.__tenafyApproved = true')
-            self.api.event('payment_pending', instrument_reference=irn)
-            self.status = 'payment_pending'
-            # Staff complete payment / bank verification. Do not script bank login
-            # or charge buttons. Wait for the government certificate screen.
-            loc = self.locator(self.profile['certificate_download'])
-            loc.wait_for(state='visible', timeout=self.profile.get('payment_wait_ms', 30*60*1000))
-            number = reference(self.read(self.profile['certificate_number']))
-            with self.page.expect_download(timeout=60000) as download_info:
-                loc.click()
-            download = download_info.value
-            file = self.directory / 'certificate.pdf'
-            download.save_as(str(file))
-            if file.stat().st_size > 8*1024*1024:
-                raise HelperError('certificate_too_large')
-            self.api.certificate(file.read_bytes(), reference=irn, number=number, amount=amount)
-            self.status = 'stamped'
-        except Exception as exc:
+            self.retrieve_certificate(amount)
+        except Exception:
             status = 'uncertain' if self.submission_started else 'failed'
             try:
                 self.api.event(status, error_code='portal_interrupted' if self.submission_started else 'portal_preparation_failed')

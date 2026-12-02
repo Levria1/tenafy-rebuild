@@ -6,7 +6,58 @@ const w = require('../src/services/stampingWorkflow');
 const { buildStampingXml } = require('../src/services/stampingXml');
 const { validateCertificate } = require('../src/services/stampingCertificate');
 const secret = 'synthetic-stamping-test-secret-at-least-32-characters';
-const { payload, certificatePdf } = require('../test-support/stamping');
+const { payload, certificatePdf, context } = require('../test-support/stamping');
+const { loadSignedRequestContext } = require('../src/services/stampingContext');
+
+test('the workstation uses the signed terms and reviewed area, registry address and corporate ID',()=>{
+  const ctx=context('501');
+  ctx.signedTemplateHtml="<p>By the Landlord Name: Fixture Company Business Registration Number: 12345678</p><p><strong>Landlord’s Registered Address</strong>: 1 Example Road</p>";
+  ctx.lease.credits=1;
+  ctx.tenants=[
+    { first_name:'Current display name', signed_name:'Name on signed agreement', id_card:'Z9876543', id_type:'passport' },
+    { company_name:'Example Corporate Tenant', type:1, id_card:'87654321', id_type:'other' },
+  ];
+  const draft=w.buildWorkstationPayload(ctx);
+  assert.equal(draft.signed_pdf_url,'/api/stamping/requests/501/document');
+  assert.equal(draft.address.area_code,'H');
+  assert.equal(draft.landlord.correspondence_address,'1 Example Road');
+  assert.equal(draft.tenants[0].english_name,'Name on signed agreement');
+  assert.equal(draft.tenants[1].id_type,'business_registration');
+  assert.equal(draft.rent.field,'total');
+  assert.equal(draft.rent.amount,null);
+  assert.ok(w.validateWorkstationPayload(draft).includes('Passport tenant correspondence address'));
+  const reviewed=w.reviewedPayload(draft,{
+    duplicates:0, applicant_capacity:'landlord', rent:{field:'total',amount:'225000'},
+    tenants:draft.tenants.map(({english_name,id_type,id_no})=>({english_name,id_type,id_no,correspondence_address:'75 Test Street'})),
+  });
+  assert.deepEqual(w.validateWorkstationPayload(reviewed),[]);
+  assert.ok(w.validateWorkstationPayload({...reviewed,duplicates:1,applicant_capacity:'agent'}).length >= 2);
+});
+
+test('the signed request reads only its own signers and does not choose a current template for a missing historical version',async()=>{
+  const calls=[];
+  const pool={execute:async(sql,params)=>{
+    calls.push(sql);
+    if(sql.includes('f.id AS signed_file_id')){
+      assert.deepEqual(params,['501','10','10']);
+      assert.match(sql,/f\.org_id = sr\.org_id/);
+      return [[{id:'501',lease_id:'400',property_id:'20',template_id:'300',template_version:2,signed_file_id:'901'}]];
+    }
+    if(sql.includes('FROM signature_party')){
+      assert.deepEqual(params,['10','501']);
+      assert.match(sql,/t\.org_id = sr\.org_id/);
+      return [[{signer_name:'Signed fixture tenant',tenant_id:'101',id_type:'hkid'}]];
+    }
+    if(/lease_revision|lease_template/.test(sql))return [[]];
+    throw Error('Unexpected query');
+  }};
+  const data=await loadSignedRequestContext(pool,'10','501');
+  assert.equal(data.request.signed_file_id,'901');
+  assert.equal(data.tenants[0].signed_name,'Signed fixture tenant');
+  assert.equal(data.tenantSource,'signature_parties');
+  assert.equal(data.missingSignedTemplate,true);
+  assert.ok(!calls.some(sql=>/leasing_additional_tenant|property_lease_template/.test(sql)));
+});
 
 test('launch and session capabilities cannot become staff login tokens or cross purpose',()=>{
   const launch=w.signCapability(secret,{orgId:'1',jobId:'2',purpose:'launch'},'5m');

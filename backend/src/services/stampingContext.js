@@ -31,6 +31,9 @@ async function loadLandlordTemplates(pool, orgId, templateId, templateVersion, p
     );
     if (snap) return { signedTemplateHtml: html(snap), propertyTemplateHtmls: [] };
   }
+  if (templateId != null || templateVersion != null) {
+    return { signedTemplateHtml: null, propertyTemplateHtmls: [], missingSignedTemplate: true };
+  }
   const [rows] = await pool.execute(
     `SELECT lt.header_html, lt.body_html, lt.footer_html
        FROM property_lease_template plt
@@ -43,7 +46,7 @@ async function loadLandlordTemplates(pool, orgId, templateId, templateVersion, p
 
 async function loadSignedRequestContext(pool, orgId, requestId) {
   const [[row]] = await pool.execute(
-    `SELECT sr.id, sr.lease_id, sr.status, sr.signature_method, sr.signed_file_id,
+    `SELECT sr.id, sr.lease_id, sr.status, sr.signature_method, f.id AS signed_file_id,
             sr.template_id, sr.template_version,
             DATE_FORMAT(sr.term_start, '%Y-%m-%d') AS term_start,
             DATE_FORMAT(sr.term_end, '%Y-%m-%d') AS term_end,
@@ -57,11 +60,12 @@ async function loadSignedRequestContext(pool, orgId, requestId) {
             u.id AS unit_id, u.name AS unit_name, u.account_name AS unit_account_name,
             p.id AS property_id, p.display_name AS property_name, p.street_address, p.district,
             p.landlord_name,
-            t.id AS tenant_id, t.first_name, t.last_name, t.company_name, t.id_card, t.id_type
+            t.id AS tenant_id, t.first_name, t.last_name, t.company_name, t.id_card, t.id_type, t.type AS tenant_type
        FROM signature_request sr
        JOIN leasing l ON sr.lease_id = l.id
        JOIN unit u ON l.unit_id = u.id
        JOIN property p ON u.property_id = p.id
+       LEFT JOIN file f ON f.id = sr.signed_file_id AND f.org_id = sr.org_id AND f.deleted_at IS NULL
        LEFT JOIN tenant t ON l.tenant_id = t.id AND t.org_id = p.org_id
       WHERE sr.id = ? AND sr.org_id = ? AND sr.status = 3
         AND p.org_id = ? AND l.deleted_at IS NULL
@@ -69,6 +73,17 @@ async function loadSignedRequestContext(pool, orgId, requestId) {
     [requestId, orgId, orgId]
   );
   if (!row) return null;
+
+  const [signers] = await pool.execute(
+    `SELECT COALESCE(NULLIF(TRIM(sp.typed_name), ''), sp.signer_name) AS signer_name,
+            sp.tenant_id, t.company_name, t.id_card, t.id_type, t.type
+       FROM signature_party sp
+       JOIN signature_request sr ON sr.id = sp.request_id AND sr.org_id = ?
+       LEFT JOIN tenant t ON t.id = sp.tenant_id AND t.org_id = sr.org_id AND t.deleted_at IS NULL
+      WHERE sp.request_id = ? AND sp.role = 'tenant'
+      ORDER BY sp.sort_order, sp.id`,
+    [orgId, requestId]
+  );
 
   const [[lease], [unit], [property], [primaryTenant]] = [
     [{
@@ -83,12 +98,12 @@ async function loadSignedRequestContext(pool, orgId, requestId) {
     }],
     row.tenant_id ? [{
       id: row.tenant_id, first_name: row.first_name, last_name: row.last_name,
-      company_name: row.company_name, id_card: row.id_card, id_type: row.id_type,
+      company_name: row.company_name, id_card: row.id_card, id_type: row.id_type, type: row.tenant_type,
     }] : [null],
   ];
 
-  const [additionalTenants] = await pool.execute(
-    `SELECT t.id, t.first_name, t.last_name, t.company_name, t.id_card, t.id_type
+  const [additionalTenants] = signers.length ? [[]] : await pool.execute(
+    `SELECT t.id, t.first_name, t.last_name, t.company_name, t.id_card, t.id_type, t.type
        FROM leasing_additional_tenant lat
        JOIN tenant t ON t.id = lat.tenant_id
       WHERE lat.leasing_id = ? AND t.org_id = ? AND t.deleted_at IS NULL
@@ -104,12 +119,12 @@ async function loadSignedRequestContext(pool, orgId, requestId) {
     [String(lease.id)]
   );
 
-  const { signedTemplateHtml, propertyTemplateHtmls } =
+  const templates =
     await loadLandlordTemplates(pool, orgId, row.template_id, row.template_version, row.property_id);
 
   return {
-    signedTemplateHtml,
-    propertyTemplateHtmls,
+    ...templates,
+    tenantSource: signers.length ? 'signature_parties' : 'current_lease',
     request: {
       id: row.id, lease_id: row.lease_id, status: row.status, signature_method: row.signature_method,
       signed_file_id: row.signed_file_id, term_start: row.term_start, term_end: row.term_end,
@@ -118,7 +133,11 @@ async function loadSignedRequestContext(pool, orgId, requestId) {
     lease,
     unit,
     property,
-    tenants: [primaryTenant, ...additionalTenants].filter(Boolean),
+    tenants: signers.length ? signers.map(signer => ({
+      id: signer.tenant_id, first_name: signer.signer_name,
+      id_card: signer.id_card, id_type: signer.id_type, company_name: signer.company_name, type: signer.type,
+      signed_name: signer.signer_name,
+    })) : [primaryTenant, ...additionalTenants].filter(Boolean),
     revisions,
   };
 }

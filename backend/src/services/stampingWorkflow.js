@@ -1,6 +1,6 @@
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
-const { computeTerm, isValidHkid } = require('./stampingPayload');
+const { buildStampingPayload, computeTerm, isValidHkid } = require('./stampingPayload');
 
 const newId = () => (BigInt(Date.now()) * 1000000n + BigInt(crypto.randomInt(1000000))).toString();
 const hash = value => crypto.createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
@@ -66,6 +66,61 @@ const scalar = value => {
   if (!['string', 'number'].includes(typeof value) || (typeof value === 'number' && !Number.isFinite(value))) throw new StampingError('Stamping fields must be text or finite numbers.');
   return String(value).trim();
 };
+const districts = {
+  H: ['hong kong', 'central and western', 'wan chai', 'eastern', 'southern'],
+  K: ['kowloon', 'kowloon city', 'kwun tong', 'sham shui po', 'wong tai sin', 'yau tsim mong'],
+  N: ['new territories', 'islands', 'kwai tsing', 'north', 'sai kung', 'sha tin', 'tai po', 'tsuen wan', 'tuen mun', 'yuen long'],
+};
+const adjustedRent = p => p.warnings?.some(w => ['rent_changes_during_term', 'lease_has_credits'].includes(w.code));
+
+function buildWorkstationPayload(ctx) {
+  const p = buildStampingPayload(ctx);
+  const warning = (code, message) => p.warnings.push({ code, message });
+  p.signed_pdf_url = ctx.request.signed_file_id ? `/api/stamping/requests/${p.request_id}/document` : null;
+  p.payment_method = 'online';
+  p.applicant_name = p.landlord.english_name || '';
+  const district = String(p.address.district || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  p.address.area_code = Object.keys(districts).find(code => districts[code].includes(district)) || null;
+  if (!p.address.area_code) warning('area_required', 'Choose the property area from the signed address.');
+  if (ctx.missingSignedTemplate) {
+    warning('signed_template_missing', 'The signed template version could not be found. Enter the landlord details from the signed PDF.');
+  } else if (ctx.signedTemplateHtml) {
+    const text = ctx.signedTemplateHtml.replace(/<\s*(?:br\b|\/(?:p|div|tr|td|li)\b)[^>]*>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ').replace(/&amp;/gi, '&').replace(/&nbsp;/gi, ' ');
+    const matches = [...text.matchAll(/Landlord(?:['’]|&(?:rsquo|apos);|&#39;)s[^\S\n]+Registered[^\S\n]+Address[^\S\n]*:?[ \t]*([^\n]{1,500})/gi)];
+    const addresses = [...new Set(matches.map(match => match[1].trim())
+      .filter(value => value && !/[{}:]/.test(value)))];
+    if (addresses.length === 1) p.landlord.correspondence_address = addresses[0];
+  }
+  if (!p.landlord.correspondence_address) warning('landlord_address_review', 'Use the signed PDF to confirm the landlord’s registered address if the portal asks for it.');
+  if (ctx.tenantSource === 'current_lease') {
+    warning('tenant_source_review', 'This document has no linked tenant signers. Check every party against the signed PDF.');
+  }
+  p.tenants.forEach((tenant, index) => {
+    const source = ctx.tenants[index];
+    if (source.signed_name && Number(source.type) !== 1) tenant.english_name = source.signed_name;
+    if (tenant.id_type === 'other' || (Number(source.type) === 1 && tenant.id_type_source === 'inferred')) {
+      tenant.id_type = Number(source.type) === 1 && /^\d{8}$/.test(scalar(tenant.id_no).replace(/[\s-]/g, ''))
+        ? 'business_registration' : null;
+      warning('company_id_review_' + index, 'Check the tenant’s ID type against the signed agreement.');
+    }
+  });
+  if (adjustedRent(p)) p.rent = { ...p.rent, field: 'total', amount: null };
+  return p;
+}
+
+function validateWorkstationPayload(p) {
+  const errors = validatePayload(p);
+  if (!['H','K','N'].includes(p.address?.area_code)) errors.push('Property area (Hong Kong, Kowloon or New Territories)');
+  if (p.duplicates !== 0) errors.push('The Windows helper supports originals only (0 duplicates)');
+  if (p.applicant_capacity !== 'landlord') errors.push('The Windows helper supports Landlord as applicant');
+  if (adjustedRent(p) && p.rent?.field !== 'total') errors.push('Full-term total rent for an adjusted schedule');
+  for (const tenant of p.tenants || []) {
+    if (tenant.id_type === 'passport' && !scalar(tenant.correspondence_address)) errors.push('Passport tenant correspondence address');
+    if (scalar(tenant.correspondence_address).length > 150) errors.push('Correspondence address up to 150 characters');
+  }
+  return [...new Set(errors)];
+}
 function reviewedPayload(base, edits) {
   if (!edits || typeof edits !== 'object' || Array.isArray(edits)) throw new StampingError('Review the signed document details first.');
   const allowed = ['signed_on', 'duplicates', 'applicant_name', 'applicant_capacity', 'tenants', ...Object.keys(TEXT_FIELDS)];
@@ -91,6 +146,10 @@ function reviewedPayload(base, edits) {
     });
   }
   p.payment_method = 'online';
+  p.landlord.br_no = scalar(p.landlord.br_no).replace(/[\s-]/g, '');
+  for (const tenant of p.tenants) {
+    if (tenant.id_type === 'business_registration') tenant.id_no = scalar(tenant.id_no).replace(/[\s-]/g, '');
+  }
   p.applicant_name = p.applicant_name || p.landlord.english_name || '';
   p.term = computeTerm({ term_start: p.term.start, term_end: p.term.end, term_stamp_end: p.term.end }, {}, []);
   p.rent = { field: p.rent.field, amount: p.rent.amount };
@@ -122,14 +181,14 @@ function validatePayload(p) {
     requireText(t.english_name, 'Tenant legal name'); requireText(t.id_no, 'Tenant ID number');
     if (!['hkid', 'passport', 'business_registration'].includes(t.id_type)) errors.push('Tenant ID type');
     if (t.id_type === 'hkid' && !isValidHkid(t.id_no)) errors.push('Valid tenant HKID');
-    if (t.id_type === 'passport' && !/^[A-Za-z0-9][A-Za-z0-9-]{2,31}$/.test(scalar(t.id_no))) errors.push('Tenant passport number');
+    if (t.id_type === 'passport' && !/^[A-Za-z0-9][A-Za-z0-9-]{2,29}$/.test(scalar(t.id_no))) errors.push('Tenant passport number');
     if (t.id_type === 'business_registration' && !/^\d{8}$/.test(scalar(t.id_no).replace(/[\s-]/g, ''))) errors.push('Tenant eight-digit BR number');
   }
   return [...new Set(errors)];
 }
 function publicJob(row) {
   if (!row) return null;
-  const keys = ['id', 'org_id', 'request_id', 'status', 'version', 'payload_hash', 'instrument_reference', 'amount_due', 'certificate_number', 'amount_paid', 'certificate_file_id', 'error_code', 'created_at', 'updated_at'];
+  const keys = ['id', 'org_id', 'request_id', 'signed_file_id', 'status', 'version', 'payload_hash', 'instrument_reference', 'amount_due', 'certificate_number', 'amount_paid', 'certificate_file_id', 'error_code', 'created_at', 'updated_at'];
   return Object.fromEntries(keys.map(k => [k, row[k] ?? null]));
 }
-module.exports = { newId, hash, isIrdReference, StampingError, signCapability, readCapability, transition, reviewedPayload, validatePayload, publicJob };
+module.exports = { newId, hash, isIrdReference, StampingError, signCapability, readCapability, transition, buildWorkstationPayload, reviewedPayload, validatePayload, validateWorkstationPayload, publicJob };

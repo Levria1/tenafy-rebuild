@@ -8,13 +8,12 @@ const config = require('../config');
 const { authenticate, requirePermission } = require('../middleware/auth');
 const { getOrgPool } = require('../config/poolRegistry');
 const { loadSignedRequestContext } = require('../services/stampingContext');
-const { buildStampingPayload } = require('../services/stampingPayload');
 const workflow = require('../services/stampingWorkflow');
 const sqlStore = require('../services/stampingStore');
 const { validateCertificate } = require('../services/stampingCertificate');
 const { buildStampingXml } = require('../services/stampingXml');
 
-const sourceHash = ctx => workflow.hash({ payload: buildStampingPayload(ctx), signed_file_id: String(ctx.request.signed_file_id || '') });
+const sourceHash = ctx => workflow.hash({ payload: workflow.buildWorkstationPayload(ctx), signed_file_id: String(ctx.request.signed_file_id || '') });
 function createStampingRouter({ auth = authenticate, permission = requirePermission, getPool = getOrgPool,
   loadContext = loadSignedRequestContext, store = sqlStore, secret = config.jwtSecret,
   uploadsDir = path.join(__dirname, '../../uploads'), checkCertificate = validateCertificate } = {}) {
@@ -112,17 +111,17 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
   router.post('/jobs/:id/uncertain', edit, handle(async (req, res) => success(res, workflow.publicJob(await store.markUncertain(req.pool, req.user.orgId, req.params.id, req.user.id)))));
   router.get('/requests/:id', read, handle(async (req, res) => {
     const ctx = await context(req.pool, req.user.orgId, req.params.id);
-    const payload = buildStampingPayload(ctx); payload.payment_method = 'online'; payload.applicant_name = payload.landlord.english_name || '';
+    const payload = workflow.buildWorkstationPayload(ctx);
     const job = await store.existing(req.pool, req.user.orgId, req.params.id);
     success(res, { payload, job: workflow.publicJob(job), reviewed_payload: job?.payload_json || null, source_changed: !!job && job.source_hash !== sourceHash(ctx) });
   }));
   router.post('/requests/:id/launch', edit, handle(async (req, res) => {
     if (req.body.confirmed_signed_details !== true) throw new workflow.StampingError('Confirm these details against the signed agreement.');
     const ctx = await context(req.pool, req.user.orgId, req.params.id);
-    const payload = workflow.reviewedPayload(buildStampingPayload(ctx), req.body.payload);
-    const errors = workflow.validatePayload(payload);
+    const payload = workflow.reviewedPayload(workflow.buildWorkstationPayload(ctx), req.body.payload);
+    const errors = workflow.validateWorkstationPayload(payload);
     if (errors.length) throw new workflow.StampingError(`Complete or correct: ${errors.join('; ')}`);
-    const result = await store.prepare(req.pool, { orgId: req.user.orgId, requestId: req.params.id, userId: req.user.id,
+    const result = await store.prepare(req.pool, { orgId: req.user.orgId, requestId: req.params.id, signedFileId: ctx.request.signed_file_id, userId: req.user.id,
       sourceHash: sourceHash(ctx), payload,
       makeTicket: jobId => workflow.signCapability(secret, { orgId: req.user.orgId, jobId, purpose: 'launch' }, '5m') });
     success(res, { job: workflow.publicJob(result.job), launch_uri: `tenafy-stamp://run?ticket=${encodeURIComponent(result.ticket)}` });

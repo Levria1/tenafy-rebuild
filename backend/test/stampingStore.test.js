@@ -57,10 +57,13 @@ test('scratch MySQL: idempotent migration, tenant boundaries, one-use claims, no
   assert.equal((await call('POST','/requests/500/launch',{payload:{}})).status,400);
   const launches=await Promise.all([launch('500'),launch('500')]);assert.ok(launches.every(r=>r.status===200));
   const jobId=launches[0].body.data.job.id;assert.equal(jobId,launches[1].body.data.job.id);
+  assert.equal(String(launches[0].body.data.job.signed_file_id),'900');
+  assert.equal((await launch('503')).status,409);
   const claims=await Promise.all(launches.map(r=>claim(token(r))));
   assert.deepEqual(claims.map(r=>r.status).sort(),[200,409]);
   const live=claims.find(r=>r.status===200),session=live.body.data.session_token;
   assert.equal(live.body.data.job.status,'preparing');
+  assert.equal(live.body.data.payload.signed_pdf_url,'/api/stamping/requests/500/document');
   assert.equal((await call('GET',`/jobs/${jobId}`,undefined,{...staff,'x-staff-org':'2'})).status,404);
   assert.equal((await call('GET',`/jobs/${jobId}`,undefined,{Authorization:`Bearer ${session}`})).status,401);
   assert.equal((await event(session,'stamped')).status,409);

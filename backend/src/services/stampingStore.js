@@ -36,17 +36,18 @@ async function list(pool, orgId) {
   const [rows] = await pool.execute('SELECT * FROM stamping_job WHERE org_id = ? ORDER BY updated_at DESC LIMIT 2000', [orgId]);
   return rows.map(decode);
 }
-async function prepare(pool, { orgId, requestId, userId, sourceHash, payload, makeTicket }) {
+async function prepare(pool, { orgId, requestId, signedFileId, userId, sourceHash, payload, makeTicket }) {
   return transaction(pool, async conn => {
     await conn.execute(`INSERT INTO stamping_job
-      (id, org_id, request_id, source_hash, payload_hash, payload_json, created_by)
-      VALUES (?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id`,
-    [newId(), orgId, requestId, sourceHash, hash(payload), JSON.stringify(payload), userId]);
+      (id, org_id, request_id, signed_file_id, source_hash, payload_hash, payload_json, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id`,
+    [newId(), orgId, requestId, signedFileId, sourceHash, hash(payload), JSON.stringify(payload), userId]);
     const [[found]] = await conn.execute('SELECT id FROM stamping_job WHERE org_id = ? AND request_id = ? FOR UPDATE', [orgId, requestId]);
+    if (!found) throw new StampingError('This signed PDF is already linked to another stamping request.', 409);
     const job = await get(conn, orgId, found.id, true);
     if (!['ready', 'failed'].includes(job.status)) throw new StampingError('This contract already has a stamping attempt. Check its application/reference before starting another.', 409);
     const ticket = makeTicket(String(job.id));
-    const result = await update(conn, job, { status: 'ready', source_hash: sourceHash, payload_hash: hash(payload),
+    const result = await update(conn, job, { status: 'ready', signed_file_id: signedFileId, source_hash: sourceHash, payload_hash: hash(payload),
       payload_json: JSON.stringify(payload), ticket_hash: hash(ticket),
       ticket_expires_at: new Date(Date.now() + 5 * 60000).toISOString().slice(0, 19).replace('T', ' '), session_hash: null, error_code: null });
     await event(conn, orgId, job.id, 'ready', { type: 'staff', id: userId });

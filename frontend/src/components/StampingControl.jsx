@@ -63,7 +63,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
       const payload = {
         ...pick(values, ['signed_on','duplicates','applicant_name','applicant_capacity']),
         term: pick(values.term,['start','end']), rent: pick(values.rent,['field','amount']),
-        landlord: pick(values.landlord,['english_name','br_no']),
+        landlord: pick(values.landlord,['english_name','br_no','correspondence_address']),
         address: pick(values.address,['flat','floor','block','building','estate','street','district','area_code']),
         tenants: values.tenants.map(t => pick(t,['english_name','id_type','id_no','correspondence_address'])),
       };
@@ -118,18 +118,19 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
         <Form form={form} layout="vertical" disabled={locked}>
           <Row gutter={16}>
             {field('signed_on', 'Execution date on signed agreement', true, <Input type="date" />)}
-            {field('duplicates', 'Signed duplicates', true, <InputNumber min={0} max={3} precision={0} />)}
+            {field('duplicates', 'Signed duplicates (Windows helper supports 0)', true, <InputNumber disabled min={0} max={0} precision={0} />)}
             {field(['term','start'], 'Signed tenancy start', true, <Input type="date" />)}
             {field(['term','end'], 'Signed tenancy end (including any signed stamped-term override)', true, <Input type="date" />)}
             {field(['rent','field'], 'IRD rent basis', true, <Select options={[{ value:'monthly',label:'Monthly rent' },{ value:'total',label:'Total rent for the full signed term' }]} />)}
             {field(['rent','amount'], 'Rent amount for that basis', true, <Input type="number" min="0.01" step="0.01" />)}
             {['flat','floor','block','building','estate'].map(k => field(['address',k], k[0].toUpperCase()+k.slice(1),false))}
             {field(['address','street'], 'Street')}{field(['address','district'], 'District')}
-            {field(['address','area_code'], 'Area for IRD XML upload',false,<Select allowClear options={[{value:'H',label:'Hong Kong'},{value:'K',label:'Kowloon'},{value:'N',label:'New Territories'}]} />)}
+            {field(['address','area_code'], 'IRD property area',true,<Select options={[{value:'H',label:'Hong Kong'},{value:'K',label:'Kowloon'},{value:'N',label:'New Territories'}]} />)}
             {field(['landlord','english_name'], 'Landlord legal English name')}
             {field(['landlord','br_no'], 'Landlord eight-digit BR number')}
+            {field(['landlord','correspondence_address'], 'Landlord’s registered address',false)}
             {field('applicant_name', 'Applicant name')}
-            {field('applicant_capacity', 'Applicant capacity',true,<Select options={[{value:'landlord',label:'Landlord'},{value:'tenant',label:'Tenant'},{value:'agent',label:'Property agent'}]} />)}
+            {field('applicant_capacity', 'Applicant capacity',true,<Select disabled options={[{value:'landlord',label:'Landlord'}]} />)}
           </Row>
           <Form.List name="tenants">{(fields, {add,remove}) => <>{fields.map(f => <div key={f.key} style={{border:'1px solid #eee',padding:12,marginBottom:12}}>
             <Text strong>Tenant {f.name+1}</Text>
@@ -137,7 +138,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
               {field([f.name,'english_name'], 'Legal English name')}
               {field([f.name,'id_type'], 'ID type',true,<Select options={[{value:'hkid',label:'HKID'},{value:'passport',label:'Passport'},{value:'business_registration',label:'Business Registration'}]} />)}
               {field([f.name,'id_no'], 'ID number')}
-              {field([f.name,'correspondence_address'], 'Correspondence address (blank = rented unit)',false)}
+              {field([f.name,'correspondence_address'], 'Correspondence address (required for passport holders)',false)}
             </Row>
             {!locked && fields.length>1 && <Button danger size="small" onClick={()=>remove(f.name)}>Remove party</Button>}
           </div>)}{!locked && fields.length<4 && <Button style={{marginBottom:12}} onClick={()=>add({english_name:'',id_type:undefined,id_no:''})}>Add joint tenant from signed document</Button>}</>}</Form.List>
