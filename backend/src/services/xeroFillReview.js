@@ -94,7 +94,6 @@ async function prepare(pool,orgId,body,options={}) {
     return {identity:current.identity,expires_at:current.expires_at,path:'find_and_match',candidate,
       reference:candidate.transaction_code||'',xero_transaction_id:candidate.xero_transaction_id,financial_writes:false};
   }
-  if (candidate.match_basis === 'property_unit') fail('Confirm the payer in Xero before using this property and unit lead.');
   if (candidate.outstanding_minor !== current.identity.statement.amount_minor) {
     fail('The invoice balance differs from this bank line. Review the allocation before using Xero.');
   }

@@ -247,7 +247,7 @@ async function lookup(pool, orgId, body, options = {}) {
     ...trace.accounting.map(c => ({ ...c, kind: 'accounting', review_path: c.xero_transaction_id ? 'find_and_match_review' : 'staff_review' })),
   ].filter(c=>c._property_unit || c._wise_short_name || identity.matchesCandidate(policy,c)).map(c=>{
     const {_identity_names,_identity_reference,_identity_company,_property_unit,_wise_short_name,...publicCandidate}=c;
-    if (_property_unit) return {...publicCandidate,match_basis:'property_unit', review_path:'staff_review',
+    if (_property_unit) return {...publicCandidate,match_basis:'property_unit', review_path:'create_review',
       reasons:['exact property and unit, with one open invoice at this balance; confirm payer']};
     if (_wise_short_name) return {...publicCandidate,match_basis:'wise_short_name',
       reasons:['Wise sender given name and surname match the tenant, with one open rental invoice for this unit and balance; confirm payer']};
