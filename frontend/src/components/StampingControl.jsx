@@ -149,7 +149,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
             <Button type="primary" loading={loading} disabled={!confirmed} onClick={launch}>Prepare on Windows PC</Button>
             {launchUri && <a href={launchUri}>Open Windows helper</a>}
           </Space>
-          <p><Text type="secondary">The paired Windows helper must be installed and its IRD walkthrough completed. A launch link lasts five minutes and can be used once. Login details stay on that PC.</Text></p>
+          <p><Text type="secondary">The Windows helper prepares monthly-rent agreements over one year and stops at Sign &amp; Submit. A launch link lasts five minutes and can be used once.</Text></p>
         </>}
         {job && <Space wrap style={{marginTop:12}}>
           <Button onClick={async () => {
@@ -158,9 +158,9 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
           }}>Export IRD XML</Button>
           {running.includes(job.status) && <Button danger onClick={markUncertain}>Verify existing application</Button>}
         </Space>}
-        {job && ['payment_pending','uncertain'].includes(job.status) && <div style={{marginTop:20,borderTop:'1px solid #eee',paddingTop:12}}>
+        {job && ['review_ready','payment_pending','uncertain'].includes(job.status) && <div style={{marginTop:20,borderTop:'1px solid #eee',paddingTop:12}}>
           <Text strong>Record an existing stamp certificate</Text>
-          <p>For recovery only: verify the certificate belongs to this signed contract. This does not initiate payment.</p>
+          <p>After manual filing and payment in eTAX, verify that the certificate belongs to this signed contract.</p>
           <Form form={certForm} layout="vertical"><Row gutter={16}>
             {field('instrument_reference','IRD instrument reference')}{field('certificate_number','Stamp certificate number')}
             {field('amount_paid','Amount paid',true,<Input type="number" step="0.01" />)}

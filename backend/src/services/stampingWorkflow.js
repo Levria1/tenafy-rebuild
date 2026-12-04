@@ -31,8 +31,8 @@ const ALLOWED = {
   ready: ['preparing'],
   preparing: ['review_ready', 'verification_required', 'failed', 'uncertain'],
   verification_required: ['preparing', 'review_ready', 'uncertain'],
-  review_ready: ['submission_pending', 'verification_required', 'failed', 'uncertain'],
-  submission_pending: ['payment_pending', 'uncertain'],
+  review_ready: [],
+  submission_pending: ['uncertain'],
   payment_pending: ['uncertain'],
   uncertain: [], failed: [], stamped: [],
 };
@@ -44,10 +44,6 @@ function transition(job, status, details = {}) {
   if (status === 'review_ready') {
     if (!/^\d{1,11}(\.\d{1,2})?$/.test(String(details.amount_due))) throw new StampingError('The amount calculated by IRD is required.');
     next.amount_due = Number(details.amount_due).toFixed(2);
-  }
-  if (status === 'payment_pending') {
-    if (!isIrdReference(details.instrument_reference)) throw new StampingError('The IRD instrument reference is required.');
-    next.instrument_reference = details.instrument_reference;
   }
   if (['failed', 'uncertain'].includes(status)) {
     if (!/^[a-z_]{3,64}$/.test(details.error_code || '')) throw new StampingError('Use a diagnostic code, not portal content.');
@@ -114,7 +110,9 @@ function validateWorkstationPayload(p) {
   if (!['H','K','N'].includes(p.address?.area_code)) errors.push('Property area (Hong Kong, Kowloon or New Territories)');
   if (p.duplicates !== 0) errors.push('The Windows helper supports originals only (0 duplicates)');
   if (p.applicant_capacity !== 'landlord') errors.push('The Windows helper supports Landlord as applicant');
-  if (adjustedRent(p) && p.rent?.field !== 'total') errors.push('Full-term total rent for an adjusted schedule');
+  if (p.rent?.field !== 'monthly' || p.term?.exceeds_one_year !== true || adjustedRent(p)) {
+    errors.push('The Windows helper supports terms over one year with unadjusted monthly rent');
+  }
   for (const tenant of p.tenants || []) {
     if (tenant.id_type === 'passport' && !scalar(tenant.correspondence_address)) errors.push('Passport tenant correspondence address');
     if (scalar(tenant.correspondence_address).length > 150) errors.push('Correspondence address up to 150 characters');

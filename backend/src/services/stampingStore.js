@@ -76,10 +76,9 @@ async function advance(pool, { orgId, jobId, session, status, details, sourceHas
   return transaction(pool, async conn => {
     const job = await get(conn, orgId, jobId, true);
     if (job.session_hash !== hash(session)) throw new StampingError('Workstation session no longer valid.', 401);
-    if (status === 'submission_pending' && sourceHash !== job.source_hash) throw new StampingError('Contract changed since preparation. Do not submit.', 409);
+    if (status === 'review_ready' && sourceHash !== job.source_hash) throw new StampingError('Contract changed since preparation. Review the signed PDF again.', 409);
     // Idempotent delivery of exactly the same observation is safe. Never repeat a portal action.
     if (job.status === status) {
-      if (status === 'payment_pending' && job.instrument_reference !== details.instrument_reference) throw new StampingError('Conflicting IRD reference.', 409);
       if (status === 'review_ready' && Number(job.amount_due) !== Number(details.amount_due)) throw new StampingError('Conflicting IRD amount.', 409);
       return job;
     }
@@ -89,24 +88,24 @@ async function advance(pool, { orgId, jobId, session, status, details, sourceHas
     return result;
   });
 }
-async function certificate(pool, { orgId, jobId, session, userId, reference, number, amount, pdf, saveFile }) {
+async function certificate(pool, { orgId, jobId, userId, reference, number, amount, pdf, saveFile }) {
   return transaction(pool, async conn => {
     const job = await get(conn, orgId, jobId, true);
-    if (session && job.session_hash !== hash(session)) throw new StampingError('Workstation session no longer valid.', 401);
     if (job.status === 'stamped') {
       if (job.instrument_reference !== reference || job.certificate_number !== number || Number(job.amount_paid) !== Number(amount)) throw new StampingError('Conflicting certificate.', 409);
       return job;
     }
-    const staffRecovery = !session && job.status === 'uncertain';
-    if (!['payment_pending', 'uncertain'].includes(job.status) || (!job.instrument_reference && !staffRecovery) || (job.instrument_reference && job.instrument_reference !== reference)) {
+    if (!['review_ready', 'payment_pending', 'uncertain'].includes(job.status) ||
+      (job.status === 'payment_pending' && !job.instrument_reference) ||
+      (job.instrument_reference && job.instrument_reference !== reference)) {
       throw new StampingError('Match the certificate to the recorded IRD application before marking it stamped.', 409);
     }
     if (!isIrdReference(number) || job.amount_due == null || !/^\d{1,11}(\.\d{1,2})?$/.test(String(amount)) || Number(amount) !== Number(job.amount_due)) {
       throw new StampingError('Certificate number and paid amount must match the reviewed IRD application.');
     }
     const fileId = await saveFile(conn, pdf);
-    const result = await update(conn, job, { status: 'stamped', instrument_reference: reference, certificate_file_id: fileId, certificate_number: number, amount_paid: Number(amount).toFixed(2) });
-    await event(conn, orgId, job.id, 'stamped', { type: session ? 'helper' : 'staff', id: userId || job.id });
+    const result = await update(conn, job, { status: 'stamped', instrument_reference: reference, certificate_file_id: fileId, certificate_number: number, amount_paid: Number(amount).toFixed(2), session_hash: null });
+    await event(conn, orgId, job.id, 'stamped', { type: 'staff', id: userId });
     return result;
   });
 }

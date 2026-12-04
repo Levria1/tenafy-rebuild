@@ -30,7 +30,8 @@ test('the workstation uses the signed terms and reviewed area, registry address 
     duplicates:0, applicant_capacity:'landlord', rent:{field:'total',amount:'225000'},
     tenants:draft.tenants.map(({english_name,id_type,id_no})=>({english_name,id_type,id_no,correspondence_address:'75 Test Street'})),
   });
-  assert.deepEqual(w.validateWorkstationPayload(reviewed),[]);
+  assert.deepEqual(w.validatePayload(reviewed),[]);
+  assert.match(w.validateWorkstationPayload(reviewed).join(' '), /over one year/);
   assert.ok(w.validateWorkstationPayload({...reviewed,duplicates:1,applicant_capacity:'agent'}).length >= 2);
 });
 
@@ -71,10 +72,9 @@ test('launch and session capabilities cannot become staff login tokens or cross 
 });
 
 test('states cannot skip review, restart a possibly submitted filing or claim stamped without a certificate',()=>{
-  for(const [from,to] of [['preparing','submission_pending'],['review_ready','stamped'],['payment_pending','preparing'],['uncertain','ready'],['stamped','payment_pending']]) {
+  for(const [from,to] of [['preparing','submission_pending'],['review_ready','submission_pending'],['review_ready','stamped'],['payment_pending','preparing'],['uncertain','ready'],['stamped','payment_pending']]) {
     assert.throws(()=>w.transition({status:from},to),e=>e.status===409);
   }
-  assert.deepEqual(w.transition({status:'review_ready'},'submission_pending'),{status:'submission_pending'});
   assert.throws(()=>w.transition({status:'submission_pending'},'payment_pending',{instrument_reference:'----'}));
   assert.deepEqual(w.transition({status:'preparing'},'review_ready',{amount_due:'570'}),{status:'review_ready',amount_due:'570.00'});
 });

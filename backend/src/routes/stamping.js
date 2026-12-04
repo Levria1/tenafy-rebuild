@@ -57,11 +57,14 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
   }));
   router.post('/companion/events', limited, helper, handle(async (req, res) => {
     const { orgId, jobId, token } = req.stamp;
+    if (!['preparing', 'verification_required', 'review_ready', 'failed', 'uncertain'].includes(req.body.status)) {
+      throw new workflow.StampingError('The workstation stops at Sign & Submit. Staff complete filing and payment in the portal.', 409);
+    }
     const job = await store.authorizeSession(req.pool, orgId, jobId, token);
     let currentHash;
-    if (req.body.status === 'submission_pending') currentHash = sourceHash(await context(req.pool, orgId, job.request_id));
+    if (req.body.status === 'review_ready') currentHash = sourceHash(await context(req.pool, orgId, job.request_id));
     const result = await store.advance(req.pool, { orgId, jobId, session: token, status: req.body.status,
-      details: { amount_due: req.body.amount_due, instrument_reference: req.body.instrument_reference, error_code: req.body.error_code }, sourceHash: currentHash });
+      details: { amount_due: req.body.amount_due, error_code: req.body.error_code }, sourceHash: currentHash });
     success(res, workflow.publicJob(result));
   }));
   router.get('/companion/xml', limited, helper, handle(async (req, res) => {
@@ -69,11 +72,10 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
     res.type('application/xml'); res.send(buildStampingXml(job.payload_json));
   }));
 
-  async function acceptCertificate(req, res, isHelper) {
-    if (!isHelper && req.body.confirmed_certificate !== 'true') throw new workflow.StampingError('Verify this certificate against the signed contract.');
-    const orgId = isHelper ? req.stamp.orgId : req.user.orgId;
-    const jobId = isHelper ? req.stamp.jobId : req.params.id;
-    const job = isHelper ? await store.authorizeSession(req.pool, orgId, jobId, req.stamp.token) : await store.get(req.pool, orgId, jobId);
+  async function acceptCertificate(req, res) {
+    if (req.body.confirmed_certificate !== 'true') throw new workflow.StampingError('Verify this certificate against the signed contract.');
+    const orgId = req.user.orgId;
+    const job = await store.get(req.pool, orgId, req.params.id);
     if (!req.file) throw new workflow.StampingError('Upload the IRD certificate PDF.');
     const reference = String(req.body.instrument_reference || '');
     const number = String(req.body.certificate_number || '');
@@ -83,7 +85,7 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
     let result;
     try {
       result = await store.certificate(req.pool, { orgId, jobId: job.id,
-        session: isHelper ? req.stamp.token : null, userId: req.user?.id,
+        userId: req.user.id,
         reference, number, amount: req.body.amount_paid, pdf: req.file.buffer,
         saveFile: async (conn, bytes) => {
           const fileId = workflow.newId(), itemName = `stamp-${crypto.randomUUID()}.pdf`;
@@ -99,7 +101,10 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
   const receivePdf = (req, res, next) => upload.single('certificate')(req, res, e => {
     if (e) res.status(400).json({ code: 400, message: 'Upload one PDF of at most 8 MB.' }); else next();
   });
-  router.post('/companion/certificate', limited, helper, receivePdf, handle((req, res) => acceptCertificate(req, res, true)));
+  router.post('/companion/certificate', limited, helper, handle(async (req, res) => {
+    await store.authorizeSession(req.pool, req.stamp.orgId, req.stamp.jobId, req.stamp.token);
+    throw new workflow.StampingError('Staff must record the certificate in Tenafy after manual filing and payment.', 409);
+  }));
 
   // Staff endpoints use the existing lease edit permission. Helper capabilities
   // have a different signing key and cannot authenticate to any staff endpoint.
@@ -126,7 +131,7 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
       makeTicket: jobId => workflow.signCapability(secret, { orgId: req.user.orgId, jobId, purpose: 'launch' }, '5m') });
     success(res, { job: workflow.publicJob(result.job), launch_uri: `tenafy-stamp://run?ticket=${encodeURIComponent(result.ticket)}` });
   }));
-  router.post('/jobs/:id/certificate', edit, receivePdf, handle((req, res) => acceptCertificate(req, res, false)));
+  router.post('/jobs/:id/certificate', edit, receivePdf, handle(acceptCertificate));
   router.get('/jobs/:id/xml', read, handle(async (req, res) => {
     const job = await store.get(req.pool, req.user.orgId, req.params.id);
     res.type('application/xml'); res.setHeader('Content-Disposition', 'attachment; filename="ird-tenancy.xml"');
