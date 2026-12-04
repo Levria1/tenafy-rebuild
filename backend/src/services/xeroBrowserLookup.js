@@ -3,6 +3,7 @@ const { personOrCompanyName } = require('../utils/personName');
 const history = require('./switchboardHistorySearch');
 const bankCatalog = require('./xeroBankCatalog');
 const identity = require('../utils/xeroStatementIdentity');
+const utilityHistory = require('./xeroUtilityHistory');
 
 const fail = (message, status = 400) => { throw Object.assign(new Error(message), { status }); };
 const UUID = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
@@ -233,6 +234,26 @@ async function lookup(pool, orgId, body, options = {}) {
   const uiSlug = slug(body?.ui_org_slug), accountId = normalizeAccountId(body?.xero_account_id);
   const statement = validateStatement(body?.statement);
   const mapping = await resolveMapping(pool, orgId, uiSlug, accountId, statement, options);
+  const utilityHint = utilityHistory.statementHint(statement);
+  if (utilityHint) {
+    const utility = await utilityHistory.lookup(pool,orgId,accountId,statement,utilityHint)
+      .catch(() => ({status:'unavailable'}));
+    if (utilityHint.providers.length || ['match','conflict'].includes(utility.status)) {
+      const messages = {
+        match:'Utility coding comes from past Xero payments. This draft uses the current bank amount.',
+        no_account:'Find the exact HK Electric or CLP utility account number in the bank details.',
+        no_history:'No previous payment with that utility account was found in this Xero bank history.',
+        conflict:'Past utility payments have conflicting or incomplete coding. Review the expense manually.',
+        unavailable:'Tenafy could not read the utility payment history. Retry before filling.',
+      };
+      return envelope(orgId,uiSlug,accountId,mapping,statement,{
+        candidates:utility.candidate ? [utility.candidate] : [], utility_history:utility.status,
+        status:utility.candidate ? 'leads' : utility.status==='unavailable' ? 'unavailable' : 'no_financial_lead',
+        source_status:{utility_history:utility.status==='unavailable' ? 'unavailable' : 'ok'},
+        notices:[messages[utility.status]],
+      });
+    }
+  }
   const [traced, evidence, slips] = await Promise.all([
     traceAmounts({ pool, orgId, taneChat: null }, [{ amount: Number(statement.amount), date: statement.date, direction: statement.direction }],
       { sources: sourcesFor(mapping, statement) }),
@@ -277,7 +298,7 @@ function envelope(orgId, uiSlug, accountId, mapping, statement, result) {
         direction: statement.direction, currency: statement.currency, amount_minor: statement.amount_minor, payee:statement.payee, reference:statement.reference, description:statement.description, identity_incomplete:statement.identity_incomplete } },
     ...result, ambiguity: result.candidates.length > 1,
     capabilities: { read_only: true, live_autofill: false, final_confirmation: 'staff' },
-    notices: ['Scores rank leads; they are not probabilities or payment confirmation.',
+    notices: result.notices || ['Scores rank leads; they are not probabilities or payment confirmation.',
       'Financial leads still require exact gross amounts in the mapped bank/currency; split and partial payments need review.',
       'Stored Switchboard text is searched in a six-day window ending on the bank date, expandable to thirty days or explicitly to all retained history, across authorised conversations.',
       'Switchboard history covers copied text. Imported and verified payment slips are shown separately when available.',
