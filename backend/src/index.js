@@ -71,6 +71,7 @@ app.use('/api/inquiry', require('./routes/inquiry'));
 app.use('/api/advertising', require('./routes/advertising'));
 app.use('/api/lease-template', require('./routes/leaseTemplate'));
 app.use('/api/signature', require('./routes/signature'));
+app.use('/api/stamping', require('./routes/stamping'));
 app.use('/api/chat', require('./routes/chat'));
 app.use('/api/cleaning', require('./routes/cleaning'));
 app.use('/api/utility', require('./routes/utility'));

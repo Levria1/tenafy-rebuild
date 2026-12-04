@@ -1,0 +1,174 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import { Alert, Button, Checkbox, Col, Form, Input, InputNumber, Modal, Row, Select, Space, Tag, Typography, Upload, message } from 'antd';
+import { stamping } from '../lib/api';
+
+const { Text } = Typography;
+const labels = { ready: 'Ready', preparing: 'Preparing', review_ready: 'Review in eTAX', verification_required: 'Verification needed', submission_pending: 'Submitting — verify before retry', payment_pending: 'Awaiting payment', uncertain: 'Verify in IRD', failed: 'Preparation stopped', stamped: 'Stamped' };
+const running = ['preparing', 'review_ready', 'verification_required', 'submission_pending', 'payment_pending'];
+const mutable = job => !job || ['ready', 'failed'].includes(job.status);
+const field = (name, label, required = true, component = <Input />) => (
+  <Col xs={24} sm={12} key={JSON.stringify(name)}><Form.Item name={name} label={label} rules={required ? [{ required: true, message: 'Required' }] : []}>{component}</Form.Item></Col>
+);
+async function openPdf(request) {
+  const res = await request();
+  const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
+  const win = window.open(url, '_blank', 'noopener,noreferrer');
+  if (!win) message.info('Allow the PDF preview popup or use your browser downloads.');
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+export default function StampingControl({ requestId, initialJob, onChange }) {
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [job, setJob] = useState(initialJob || null);
+  const [context, setContext] = useState(null);
+  const [error, setError] = useState('');
+  const [confirmed, setConfirmed] = useState(false);
+  const [launchUri, setLaunchUri] = useState('');
+  const [certificate, setCertificate] = useState(null);
+  const [certForm] = Form.useForm();
+  const [form] = Form.useForm();
+  useEffect(() => setJob(initialJob || null), [initialJob]);
+  useEffect(() => {
+    if (!open || !job?.id || !running.includes(job.status)) return undefined;
+    let stopped = false, timer;
+    const poll = async () => {
+      try {
+        const res = await stamping.job(job.id);
+        if (!stopped) { setJob(res.data.data); onChange?.(res.data.data); }
+      } catch { /* The displayed state remains pending; never infer payment success. */ }
+      if (!stopped) timer = setTimeout(poll, 4000);
+    };
+    timer = setTimeout(poll, 4000);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [open, job?.id, job?.status, onChange]);
+
+  const show = async () => {
+    setOpen(true); setLoading(true); setError(''); setConfirmed(false); setLaunchUri('');
+    try {
+      const { data } = await stamping.context(requestId);
+      setContext(data.data); setJob(data.data.job);
+      const p = data.data.source_changed ? data.data.payload : (data.data.reviewed_payload || data.data.payload);
+      form.resetFields(); form.setFieldsValue(p);
+      certForm.setFieldsValue({ instrument_reference: data.data.job?.instrument_reference, amount_paid: data.data.job?.amount_due });
+    } catch (e) { setError(e.response?.data?.message || 'Unable to load this signed contract.'); }
+    finally { setLoading(false); }
+  };
+  const launch = async () => {
+    try {
+      const values = await form.validateFields();
+      const pick = (v, keys) => Object.fromEntries(keys.map(k => [k, v?.[k]]));
+      const payload = {
+        ...pick(values, ['signed_on','duplicates','applicant_name','applicant_capacity']),
+        term: pick(values.term,['start','end']), rent: pick(values.rent,['field','amount']),
+        landlord: pick(values.landlord,['english_name','br_no','correspondence_address']),
+        address: pick(values.address,['flat','floor','block','building','estate','street','district','area_code']),
+        tenants: values.tenants.map(t => pick(t,['english_name','id_type','id_no','correspondence_address'])),
+      };
+      if (!confirmed) { message.warning('Review the details against the signed agreement first.'); return; }
+      setLoading(true);
+      const res = await stamping.launch(requestId, { payload, confirmed_signed_details: true });
+      setJob(res.data.data.job); onChange?.(res.data.data.job); setLaunchUri(res.data.data.launch_uri);
+      window.location.href = res.data.data.launch_uri;
+    } catch (e) {
+      if (!e.errorFields) message.error(e.response?.data?.message || 'Unable to prepare stamping. Check the job before retrying.');
+    } finally { setLoading(false); }
+  };
+  const uploadCertificate = async () => {
+    try {
+      const values = await certForm.validateFields();
+      if (!certificate) { message.warning('Choose the IRD stamp certificate PDF.'); return; }
+      setLoading(true);
+      const body = new FormData(); Object.entries(values).forEach(([k, v]) => body.append(k, v));
+      body.append('confirmed_certificate', 'true'); body.append('certificate', certificate);
+      const res = await stamping.attachCertificate(job.id, body);
+      setJob(res.data.data); onChange?.(res.data.data); message.success('Stamp certificate recorded.');
+    } catch (e) { if (!e.errorFields) message.error(e.response?.data?.message || 'Certificate could not be verified.'); }
+    finally { setLoading(false); }
+  };
+  const markUncertain = () => Modal.confirm({
+    title: 'Stop automatic processing and verify in IRD?',
+    content: 'Close the helper first. This revokes its job access. It does not cancel any IRD application or payment. Check that existing application and attach its certificate here; do not start a fresh filing.',
+    onOk: async () => {
+      const res = await stamping.markUncertain(job.id);
+      setJob(res.data.data); onChange?.(res.data.data);
+    },
+  });
+  const locked = !mutable(job);
+  return <>
+    <Space size={4} wrap>
+      {job && <Tag color={job.status === 'stamped' ? 'green' : ['uncertain', 'submission_pending'].includes(job.status) ? 'orange' : 'blue'}>{labels[job.status] || job.status}</Tag>}
+      <Button size="small" onClick={show}>{job ? 'Stamping details' : 'Prepare stamping'}</Button>
+    </Space>
+    <Modal open={open} title="Stamp this signed contract" width={920} onCancel={() => setOpen(false)} footer={null} destroyOnClose={false}>
+      {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 16 }} />}
+      {context && <>
+        <Space wrap style={{ marginBottom: 16 }}>
+          <Button onClick={() => openPdf(() => stamping.document(requestId)).catch(() => message.error('Unable to open signed PDF.'))}>Review signed PDF</Button>
+          {job && <Tag color={job.status === 'stamped' ? 'green' : 'blue'}>{labels[job.status]}</Tag>}
+          {job?.instrument_reference && <Text>IRD reference: {job.instrument_reference}</Text>}
+          {job?.amount_due != null && <Text>IRD amount: HK${Number(job.amount_due).toFixed(2)}</Text>}
+          {job?.certificate_file_id && <Button onClick={() => openPdf(() => stamping.certificate(job.id)).catch(() => message.error('Unable to open certificate.'))}>View stamp certificate</Button>}
+        </Space>
+        {context.source_changed && <Alert type="warning" message="Contract data changed. Review the latest signed document before preparing again." style={{ marginBottom: 12 }} />}
+        {!!context.payload?.warnings?.length && <Alert type="warning" showIcon message="Check the source details" description={<ul>{context.payload.warnings.map(w => <li key={w.code}>{w.message}</li>)}</ul>} style={{ marginBottom: 12 }} />}
+        {locked && <Alert type="info" showIcon message="This contract already has an attempt" description="Continue in the Windows helper/IRD. Tenafy will not start another filing while this application may be submitted or paid." style={{ marginBottom: 12 }} />}
+        <Form form={form} layout="vertical" disabled={locked}>
+          <Row gutter={16}>
+            {field('signed_on', 'Execution date on signed agreement', true, <Input type="date" />)}
+            {field('duplicates', 'Signed duplicates (Windows helper supports 0)', true, <InputNumber disabled min={0} max={0} precision={0} />)}
+            {field(['term','start'], 'Signed tenancy start', true, <Input type="date" />)}
+            {field(['term','end'], 'Signed tenancy end (including any signed stamped-term override)', true, <Input type="date" />)}
+            {field(['rent','field'], 'IRD rent basis', true, <Select options={[{ value:'monthly',label:'Monthly rent' },{ value:'total',label:'Total rent for the full signed term' }]} />)}
+            {field(['rent','amount'], 'Rent amount for that basis', true, <Input type="number" min="0.01" step="0.01" />)}
+            {['flat','floor','block','building','estate'].map(k => field(['address',k], k[0].toUpperCase()+k.slice(1),false))}
+            {field(['address','street'], 'Street')}{field(['address','district'], 'District')}
+            {field(['address','area_code'], 'IRD property area',true,<Select options={[{value:'H',label:'Hong Kong'},{value:'K',label:'Kowloon'},{value:'N',label:'New Territories'}]} />)}
+            {field(['landlord','english_name'], 'Landlord legal English name')}
+            {field(['landlord','br_no'], 'Landlord eight-digit BR number')}
+            {field(['landlord','correspondence_address'], 'Landlord’s registered address',false)}
+            {field('applicant_name', 'Applicant name')}
+            {field('applicant_capacity', 'Applicant capacity',true,<Select disabled options={[{value:'landlord',label:'Landlord'}]} />)}
+          </Row>
+          <Form.List name="tenants">{(fields, {add,remove}) => <>{fields.map(f => <div key={f.key} style={{border:'1px solid #eee',padding:12,marginBottom:12}}>
+            <Text strong>Tenant {f.name+1}</Text>
+            <Row gutter={16}>
+              {field([f.name,'english_name'], 'Legal English name')}
+              {field([f.name,'id_type'], 'ID type',true,<Select options={[{value:'hkid',label:'HKID'},{value:'passport',label:'Passport'},{value:'business_registration',label:'Business Registration'}]} />)}
+              {field([f.name,'id_no'], 'ID number')}
+              {field([f.name,'correspondence_address'], 'Correspondence address (required for passport holders)',false)}
+            </Row>
+            {!locked && fields.length>1 && <Button danger size="small" onClick={()=>remove(f.name)}>Remove party</Button>}
+          </div>)}{!locked && fields.length<4 && <Button style={{marginBottom:12}} onClick={()=>add({english_name:'',id_type:undefined,id_no:''})}>Add joint tenant from signed document</Button>}</>}</Form.List>
+        </Form>
+        {!locked && <>
+          <Checkbox checked={confirmed} onChange={e => setConfirmed(e.target.checked)}>I checked these details, including execution date, tenancy term, parties and rent, against this signed document.</Checkbox>
+          <Space wrap style={{marginTop:16}}>
+            <Button type="primary" loading={loading} disabled={!confirmed} onClick={launch}>Prepare on Windows PC</Button>
+            {launchUri && <a href={launchUri}>Open Windows helper</a>}
+          </Space>
+          <p><Text type="secondary">The Windows helper prepares monthly-rent agreements over one year and stops at Sign &amp; Submit. A launch link lasts five minutes and can be used once.</Text></p>
+        </>}
+        {job && <Space wrap style={{marginTop:12}}>
+          <Button onClick={async () => {
+            try { const res=await stamping.xml(job.id);const url=URL.createObjectURL(new Blob([res.data],{type:'application/xml'}));const a=document.createElement('a');a.href=url;a.download='ird-tenancy.xml';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000); }
+            catch { message.error('Check the area/address and required details before exporting XML.'); }
+          }}>Export IRD XML</Button>
+          {running.includes(job.status) && <Button danger onClick={markUncertain}>Verify existing application</Button>}
+        </Space>}
+        {job && ['review_ready','payment_pending','uncertain'].includes(job.status) && <div style={{marginTop:20,borderTop:'1px solid #eee',paddingTop:12}}>
+          <Text strong>Record an existing stamp certificate</Text>
+          <p>After manual filing and payment in eTAX, verify that the certificate belongs to this signed contract.</p>
+          <Form form={certForm} layout="vertical"><Row gutter={16}>
+            {field('instrument_reference','IRD instrument reference')}{field('certificate_number','Stamp certificate number')}
+            {field('amount_paid','Amount paid',true,<Input type="number" step="0.01" />)}
+          </Row></Form>
+          <Upload accept="application/pdf" maxCount={1} beforeUpload={file=>{setCertificate(file);return false;}} onRemove={()=>setCertificate(null)}><Button>Choose IRD certificate PDF</Button></Upload>
+          <Button style={{marginTop:12}} onClick={uploadCertificate} loading={loading}>Verify and attach certificate</Button>
+        </div>}
+      </>}
+    </Modal>
+  </>;
+}
