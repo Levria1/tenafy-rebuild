@@ -26,6 +26,21 @@ function validDate(value) {
   return date.getUTCFullYear() >= 2000 && date.getUTCFullYear() < 2100 && date.toISOString().slice(0, 10) === value;
 }
 
+const receiptMonths = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+
+function receiptDate(text) {
+  const pattern=/^[ \t]*(?:transfer date|payment date|transaction date|date)[ \t]*[:：]?[ \t]*(?:\r?\n[ \t]*)?(\d{4}-\d{2}-\d{2}|(?:today,[ \t]*)?\d{1,2}[ \t]+[a-z]{3}[ \t]+\d{4})[ \t]*$/gim;
+  const dates=new Set([...text.matchAll(pattern)].map(([,value])=>{
+    const parts=/^(?:today,[ \t]*)?(\d{1,2})[ \t]+([a-z]{3})[ \t]+(\d{4})$/i.exec(value);
+    if(!parts)return value;
+    const [,day,month,year]=parts;
+    const number=receiptMonths.indexOf(month.toLowerCase())+1;
+    return `${year}-${String(number).padStart(2,'0')}-${day.padStart(2,'0')}`;
+  }));
+  const [date]=dates;
+  return dates.size===1&&validDate(date)?date:null;
+}
+
 function suggestions(text) {
   // Leave unreadable or ambiguous values blank. OCR never verifies a payment.
   const unique = regex => {
@@ -37,22 +52,27 @@ function suggestions(text) {
   // Wise's payment receipt repeats the amount in a sentence, for example
   // "We sent 15,000 HKD to ...". The label prevents unrelated totals matching.
   const wise = [...text.matchAll(/^[ \t]*(?:we|you) sent[ \t]+([0-9][0-9,.]*)[ \t]+([A-Z]{3})[ \t]+to[ \t]+\S/gim)];
-  const sentCurrencies = new Set(wise.map(match=>match[2].toUpperCase()));
-  const currency = wise.length ? (sentCurrencies.size === 1 ? [...sentCurrencies][0] : null) : statedCurrency;
-  const amountValues = [...new Set([...labelled,...wise].map(match=>match[1].replaceAll(',','')))];
-  const candidates = [...labelled,...wise];
+  const completed = /^[ \t]*transfer completed[ \t]*$/im.test(text);
+  const bank = completed ? [...text.matchAll(/^[ \t]*successfully transferred[ \t]+([A-Z]{3})[ \t]+([0-9][0-9,.]*)[ \t]+to(?:[ \t]+\S|[ \t]*\r?$)/gim)] : [];
+  const transfers = [...wise.map(match=>[match[1],match[2]]),...bank.map(match=>[match[2],match[1]])];
+  const sentCurrencies = new Set(transfers.map(([,currency])=>currency.toUpperCase()));
+  const currency = transfers.length ? (sentCurrencies.size === 1 ? [...sentCurrencies][0] : null) : statedCurrency;
+  const amounts = [...labelled.map(match=>match[1]),...transfers.map(([amount])=>amount)];
+  const amountValues = [...new Set(amounts.map(value=>value.replaceAll(',','')))];
   const rawAmount = amountValues.length === 1 &&
-    candidates.every(match=>/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(match[1])) ? amountValues[0] : null;
-  const wiseAmount = wise.length > 0 && wise.every(match=>match[2].toUpperCase()===currency);
-  const date = unique(/^\s*(?:transfer date|payment date|transaction date|date)\s*[:：]?\s*(\d{4}-\d{2}-\d{2})\s*$/gim);
+    amounts.every(value=>/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(value)) ? amountValues[0] : null;
+  const wiseAmount = wise.length > 0 && !bank.length && wise.every(match=>match[2].toUpperCase()===currency);
+  const reference=unique(/^\s*(?:transaction reference|transfer reference|reference)\s*[:：]\s*([^\r\n]+)$/gim);
+  const transactionId=completed ? unique(/^[ \t]*transaction id[ \t]*[:：]?[ \t]*(?:\r?\n[ \t]*)?([a-z0-9-]{6,64})[ \t]*$/gim) : null;
   let amount = null;
   if (currency && rawAmount && /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(rawAmount)) {
     try { amount = decimalMinor(rawAmount.replaceAll(',', ''), currencyDigits(currency)); } catch { /* Manual review. */ }
   }
   return {
-    currency, amount_minor: amount, ...(wiseAmount && amount ? {amount_source:'wise_receipt'} : {}), transfer_date: validDate(date) ? date : null,
+    currency, amount_minor: amount, ...(wiseAmount && amount ? {amount_source:'wise_receipt'} : {}), transfer_date: receiptDate(text),
     payer: clean(unique(/^\s*(?:payer|sender|remitter)\s*[:：]\s*([^\r\n]+)$/gim), 180) || null,
-    transfer_reference: clean(unique(/^\s*(?:transaction reference|transfer reference|reference)\s*[:：]\s*([^\r\n]+)$/gim), 180) || null,
+    transfer_reference: clean(reference && transactionId && reference.toLowerCase() !== transactionId.toLowerCase()
+      ? null : reference || transactionId, 180) || null,
   };
 }
 
@@ -100,7 +120,11 @@ async function importSlip(pool, org, user, file, body, ocr = vision) {
     [text ? 'extracted' : 'needs_review',text||null,draft.currency,draft.amount_minor,draft.transfer_date,
       draft.payer,draft.transfer_reference,org,id]);
   }
-  return getSlip(pool,org,saved.id,true);
+  const slip=await getSlip(pool,org,saved.id,true);
+  if(slip.verified_at||!slip.ocr_text)return slip;
+  // A duplicate import may have been parsed before this receipt format was supported.
+  const {amount_source,...draft}=suggestions(slip.ocr_text);
+  return {...slip,...draft};
 }
 
 async function verify(pool, org, id, user, body) {

@@ -60,3 +60,19 @@ test('a sender-scoped Wise receipt with an exact amount can be reviewed when OCR
   assert.equal(result.items[0].transfer_date,null);
   assert.equal(result.items[0].amount_minor,1500000);
 });
+
+test('a completed bank-transfer photo verifies by its embedded remittance reference', async () => {
+  const result = await discover(null,'bank-photo-fixture',{
+    ...statement,amount_minor:2100,reference:'',description:'/ORDP/TEST PAYER/EREF/BANK987654/REMI/Stamp fee',
+  },[],{
+    contactsFor:async()=>[{phone:'85265432100',threads:[]}],
+    list:async()=>({items:[item('bank-photo',null,{channel:'whatsapp',sender_phone:'65432100'})]}),
+    download:async()=>({file}),
+    ocr:{extractText:async()=> 'Transfer Completed\nSuccessfully transferred HKD 21.00 to\nTest Recipient\nTransaction ID BANK987654\nTransfer date\nToday, 27 Nov 2026'},
+  });
+  assert.equal(result.status,'complete');
+  assert.equal(result.items.length,1);
+  assert.equal(result.items[0].amount_minor,2100);
+  assert.equal(result.items[0].transfer_date,'2026-11-27');
+  assert.equal(result.items[0].reference_match,true);
+});

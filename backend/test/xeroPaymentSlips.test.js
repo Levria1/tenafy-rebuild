@@ -20,6 +20,41 @@ test('OCR offers values only when the amount and currency are unambiguous', () =
   assert.equal(slips.suggestions('Amount paid: HKD 9999\nYou sent 15,000 HKD to Test Recipient.').amount_minor,null);
 });
 
+test('completed transfer photos support labelled human dates without accepting conflicting amounts or references', () => {
+  const photo = 'Transfer Completed\nSuccessfully transferred HKD 21.00 to Test Recipient\nTransaction ID: TEST-123456\nTransfer date\nToday, 04 Dec 2026';
+  assert.deepEqual(slips.suggestions(photo),{
+    currency:'HKD',amount_minor:2100,transfer_date:'2026-12-04',transfer_reference:'TEST-123456',payer:null,
+  });
+  assert.equal(slips.suggestions(photo.replace('Transfer Completed','Transfer Pending')).amount_minor,null);
+  assert.equal(slips.suggestions(photo+'\nAmount paid: HKD 22.00').amount_minor,null);
+  assert.equal(slips.suggestions(photo+'\nTransfer date: 2026-12-05').transfer_date,null);
+  assert.equal(slips.suggestions(photo.replace('04 Dec','31 Nov')).transfer_date,null);
+  assert.equal(slips.suggestions(photo+'\nReference: CONFLICT123').transfer_reference,null);
+});
+
+test('reimporting an unverified photo fills missing suggestions from saved OCR', async () => {
+  const id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const saved={id,currency:'HKD',amount_minor:null,transfer_date:null,payer:null,transfer_reference:null,
+    ocr_text:'Transfer Completed\nSuccessfully transferred HKD 21.00 to Test Recipient\nTransaction ID TEST123456\nTransfer date\nToday, 04 Dec 2026'};
+  let stored=saved;
+  const pool={execute:async(sql)=>{
+    if(sql.includes('ON DUPLICATE KEY'))return [{affectedRows:0}];
+    if(sql.startsWith('SELECT id'))return [[{id}]];
+    assert.match(sql,/SELECT s.id/);
+    return [[{...stored}]];
+  }};
+  const file={mimetype:'image/jpeg',originalname:'test.jpg',buffer:Buffer.from('ffd8ff1234567890','hex')};
+  const run=()=>slips.importSlip(pool,'1','2',file,{source_channel:'whatsapp'});
+  const draft=await run();
+  assert.equal(draft.amount_minor,2100);
+  assert.equal(draft.transfer_date,'2026-12-04');
+  assert.equal(draft.transfer_reference,'TEST123456');
+  stored={...saved,verified_at:'2026-12-04',amount_minor:2200,transfer_date:'2026-12-03',transfer_reference:'STAFF123'};
+  const verified=await run();
+  assert.equal(verified.amount_minor,2200);
+  assert.equal(verified.transfer_reference,'STAFF123');
+});
+
 const socket = process.env.STAMP_TEST_SOCKET;
 test('private slip flow deduplicates, verifies, scopes lookup and returns the original bytes', { skip:!socket }, async t => {
   assert.match(socket,/^\/tmp\/tenafy-(?:pr18-mysql|stamp-[a-z0-9-]+)\/mysql\.sock$/);

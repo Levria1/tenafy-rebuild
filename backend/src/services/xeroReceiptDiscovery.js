@@ -66,6 +66,15 @@ function agreesWithBank(extracted, statement) {
   return Number.isFinite(transfer) && Math.abs(transfer-bank) <= 7*dayMs;
 }
 
+function matchesBankReference(statement, value) {
+  const transferReference=normal(value);
+  if(transferReference.length<6)return false;
+  if(normal(statement.reference)===transferReference)return true;
+  const bankReferences=new Set([...String(statement.description||'').matchAll(/(?:^|\/)EREF\/([A-Z0-9-]{6,64})(?=[ \t]*(?:\/|$))/gim)]
+    .map(([,reference])=>normal(reference)));
+  return bankReferences.size===1&&bankReferences.has(transferReference);
+}
+
 async function discover(pool, org, statement, leads, deps = {}) {
   const [contact] = await (deps.contactsFor || contactsFor)(pool,org,leads);
   if (!contact || (!contact.threads.length && !email(contact.email) && !email(contact.secondary_email) && !phone(contact.phone,statement.currency))) {
@@ -131,8 +140,7 @@ async function discover(pool, org, statement, leads, deps = {}) {
     const extracted = slips.suggestions(await ocrText(org,file,signal,deps.ocr));
     if (!agreesWithBank(extracted,statement)) return null;
     const {sender_email,sender_phone,...source} = item;
-    const reference = normal(statement.reference);
-    return {...source, ...extracted, reference_match: reference.length >= 6 && normal(extracted.transfer_reference) === reference};
+    return {...source, ...extracted, reference_match: matchesBankReference(statement,extracted.transfer_reference)};
   }));
   const items = results.flatMap(r=>r.status==='fulfilled' && r.value ? [r.value] : []);
   limited ||= results.some(r=>r.status==='rejected');
