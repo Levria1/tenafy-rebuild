@@ -29,17 +29,13 @@ const XERO_CONNECTIONS_URL  = 'https://api.xero.com/connections';
 const XERO_API_BASE         = 'https://api.xero.com/api.xro/2.0';
 const REFRESH_LEEWAY_SECONDS = 60; // refresh when <60s remaining on access_token
 
-// Tenafy only READS from Xero — it never writes back. So we request every
-// read-only scope the app supports up front, but NONE of the read+write
-// variants (the bare `accounting.settings`, `accounting.payments`, etc.).
-// Requesting all read scopes now means future read-only features need NO
-// reconnect/re-consent — granted scopes are frozen into the token at connect
-// time, so anything not listed here is unavailable until the next reconnect.
+// Contact creation is the only Accounting API write. Financial scopes stay
+// read-only. An existing connection needs fresh consent for contact writes.
 const SCOPES = [
   'offline_access',                               // required for refresh_token
   // Accounting — currently used
   'accounting.banktransactions.read',             // bank transactions (sync)
-  'accounting.contacts.read',                     // payer name → tenant matching
+  'accounting.contacts',                          // contact lookup and staff-confirmed creation
   'accounting.settings.read',                     // chart of accounts (bank accounts list)
   'accounting.reports.banksummary.read',          // BankSummary → per-account closing balance
   // Accounting — reserved for future read-only features
@@ -262,7 +258,7 @@ async function getValidAccessToken(pool, orgId) {
 
   // Still valid? — return as-is.
   if (new Date(conn.expires_at).getTime() > Date.now()) {
-    return { accessToken: decrypt(conn.access_token_enc), xeroTenantId: conn.xero_tenant_id };
+    return { accessToken: decrypt(conn.access_token_enc), xeroTenantId: conn.xero_tenant_id, scopes:conn.scopes };
   }
 
   // Refresh. Xero rotates refresh_token — must persist new one.
@@ -291,7 +287,7 @@ async function getValidAccessToken(pool, orgId) {
       conn.id,
     ]
   );
-  return { accessToken: fresh.access_token, xeroTenantId: conn.xero_tenant_id };
+  return { accessToken: fresh.access_token, xeroTenantId: conn.xero_tenant_id, scopes:fresh.scope || conn.scopes };
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -310,6 +306,7 @@ async function getValidAccessToken(pool, orgId) {
  */
 async function xeroApiGet(pool, orgId, path, params = {}, options = {}) {
   const { accessToken, xeroTenantId } = await getValidAccessToken(pool, orgId);
+  if (options.expectedTenantId && xeroTenantId !== options.expectedTenantId) throw new Error('Xero organisation changed');
   const url = XERO_API_BASE + path;
   const r = await axios.get(url, {
     params,
@@ -322,6 +319,24 @@ async function xeroApiGet(pool, orgId, path, params = {}, options = {}) {
     },
   });
   return r.data;
+}
+
+async function createContact(pool, orgId, expectedTenantId, contact, idempotencyKey) {
+  const {accessToken,xeroTenantId,scopes} = await getValidAccessToken(pool,orgId);
+  if (xeroTenantId !== expectedTenantId) throw Object.assign(new Error('Xero organisation changed. Prepare the review again.'),{status:409});
+  if (!String(scopes || '').split(/\s+/).includes('accounting.contacts')) {
+    throw Object.assign(new Error('A Xero administrator must reconnect Xero and grant contact access before creating contacts.'),{status:409});
+  }
+  const response = await axios.put(XERO_API_BASE+'/Contacts',{Contacts:[contact]},{
+    timeout:10000,
+    headers:{
+      Authorization:`Bearer ${accessToken}`,
+      'Xero-Tenant-Id':xeroTenantId,
+      'Idempotency-Key':idempotencyKey,
+      Accept:'application/json',
+    },
+  });
+  return response.data;
 }
 
 module.exports = {
@@ -337,6 +352,7 @@ module.exports = {
   getValidAccessToken,
   // API
   xeroApiGet,
+  createContact,
   // Crypto (exposed for testing)
   _encrypt: encrypt,
   _decrypt: decrypt,

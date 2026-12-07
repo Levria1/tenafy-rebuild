@@ -8,6 +8,7 @@ const slips = require('../services/xeroPaymentSlips');
 const switchboardSlips = require('../services/switchboardPaymentSlips');
 const receiptDiscovery = require('../services/xeroReceiptDiscovery');
 const fillReview = require('../services/xeroFillReview');
+const contactReview = require('../services/xeroContactReview');
 const { getCatalog } = require('../services/xeroBankCatalog');
 const { resolveHistoryScope } = require('../services/switchboardHistorySearch');
 const { getMasterPool } = require('../config/poolRegistry');
@@ -113,6 +114,15 @@ const reviewLimiter = rateLimit({
 router.post('/prepare-fill', reviewLimiter, async (req,res) => {
   try {
     res.json({code:200,data:await fillReview.prepare(req.pool,String(req.user.orgId),req.body)});
+  } catch (err) { error(res,err); }
+});
+router.post('/contact-from-tenafy', requirePermission('LANDLORD/ACCOUNTING_CREATE'), reviewLimiter, async (req,res) => {
+  try {
+    const result = await contactReview.review(req.pool,String(req.user.orgId),req.body);
+    if (result.status === 'created') {
+      await logActivity(req,'CREATE','xero_contact',result.contact.id,'Created Xero contact from reviewed Tenafy invoice',{invoice_id:req.body.candidate.id});
+    }
+    res.json({code:200,data:result});
   } catch (err) { error(res,err); }
 });
 router.post('/preview-allocation', reviewLimiter, async (req,res) => {
