@@ -281,7 +281,7 @@ async function lookup(pool, orgId, body, options = {}) {
   ]);
   const trace = traced.rows[0];
   const policy = identity.identityFor(statement);
-  const candidates = [
+  let candidates = [
     ...trace.invoices.map(c => ({ ...c, kind: 'invoice', review_path: 'create_review' })),
     ...trace.leases.map(c => ({ ...c, kind: 'lease', review_path: 'staff_review' })),
     ...trace.accounting.map(c => ({ ...c, kind: 'accounting', review_path: c.xero_transaction_id ? 'find_and_match_review' : 'staff_review' })),
@@ -300,11 +300,36 @@ async function lookup(pool, orgId, body, options = {}) {
       : nameMatch === 'remittance' ? 'payer name words match remittance text' : 'payer/payee name matches';
     return {...publicCandidate,match_basis:matchBasis,reasons:[...c.reasons,...(policy.payee?[nameReason]:[]),...(policy.references.length?['reference matches']:[])]};
   }).sort((a, b) => Number(a.match_basis.startsWith('partial_')) - Number(b.match_basis.startsWith('partial_')) || b.score - a.score || a.id.localeCompare(b.id));
+  const available = !mapping.all_properties_incoming && statement.direction==='received' &&
+    candidates.length===0 && Object.values(trace.errors).every(value=>!value) &&
+    ['name','reference','name_and_reference'].includes(policy.mode);
+  let widened = false;
+  if (body?.all_properties_fallback===true && available) {
+    const scope = {...mapping,all_properties_incoming:true};
+    widened = true;
+    try {
+      const invoices = await sourcesFor(scope,statement).fetchInvoices(pool,orgId,statement);
+      candidates = invoices.filter(invoice=>{
+        if (invoice.outstanding_minor!==statement.amount_minor) return false;
+        if (invoice._lease_deposit_reference) return true;
+        const candidate = {...invoice,kind:'invoice'};
+        const exactReference = policy.references.includes(identity.normal(invoice.code));
+        const exactName = policy.payee && identity.candidateNameMatch(policy,candidate)==='exact';
+        return identity.matchesCandidate(policy,candidate) && (exactName || exactReference);
+      }).map(invoice=>{
+        const {_identity_names,_identity_company,_property_unit,_wise_short_name,_lease_deposit_reference,...candidate}=invoice;
+        return {...candidate,kind:'invoice',review_path:'create_review',match_basis:'outside_bank_scope',
+          reasons:['exact open balance and payer, invoice or lease reference · outside the bank’s usual properties']};
+      });
+    } catch {
+      trace.errors.invoices = true;
+    }
+  }
   const failures = Object.values(trace.errors).filter(Boolean).length;
   const receipts = options.discoverReceipts && statement.direction === 'received' && !trace.errors.invoices
     ? await options.discoverReceipts(statement,candidates).catch(() => ({status:'unavailable',items:[]}))
     : undefined;
-  return envelope(orgId, uiSlug, accountId, mapping, statement, { candidates, evidence, ...(slips ? { slips } : {}), ...(receipts ? { receipt_discovery:receipts } : {}), matching:{mode:policy.mode,payee:policy.payee,references:policy.references,amount_only_fallback:policy.mode==='amount_only'},
+  return envelope(orgId, uiSlug, accountId, mapping, statement, { candidates, evidence, ...(slips ? { slips } : {}), ...(receipts ? { receipt_discovery:receipts } : {}), all_properties_available:available, all_properties_searched:widened, matching:{mode:policy.mode,payee:policy.payee,references:policy.references,amount_only_fallback:policy.mode==='amount_only'},
     status: failures === 3 ? 'unavailable' : failures ? 'partial' : candidates.length ? 'leads' : policy.mode !== 'amount_only' ? 'no_identity_match' : 'no_financial_lead',
     source_status: Object.fromEntries(Object.entries(trace.errors).map(([k, v]) => [k, v ? 'unavailable' : 'ok'])) });
 }

@@ -222,7 +222,10 @@ router.post('/slips/:id/approve', slipWrite, async (req,res) => {
       if (typeof invoiceId !== 'string' || !/^\d{1,20}$/.test(invoiceId)) {
         return res.status(400).json({ code:400,message:'Invalid invoice.' });
       }
-      const invoices = await service.sourcesFor(mapping,statement).fetchInvoices(req.pool,org,statement);
+      const result = req.body.all_properties_fallback===true ? await service.lookup(req.pool,org,req.body) : null;
+      const invoices = result ? result.candidates.filter(candidate=>result.status==='leads' &&
+        result.all_properties_searched===true && candidate.kind==='invoice' && candidate.match_basis==='outside_bank_scope')
+        : await service.sourcesFor(mapping,statement).fetchInvoices(req.pool,org,statement);
       if (!invoices.some(invoice=>invoice.id===invoiceId && !invoice._property_unit)) {
         return res.status(409).json({ code:409,message:'That invoice is no longer a verified lead for this bank line.' });
       }

@@ -223,3 +223,43 @@ test('a processor memo can match one deposit invoice by exact lease, unit and ba
   assert.equal((await run('Deposit Flat 4A LEA1234',{payee:'Other Person'})).calls.length,1);
   assert.deepEqual((await run('Deposit Flat 4A LEA1234',{},[invoice,{...invoice,id:'101'}])).rows,[]);
 });
+
+test('an explicit wider search only follows a complete empty incoming search and requires strong invoice evidence', async () => {
+  const exact={id:'100',invoice_code:'TRIV12345',amount:'13800',outstanding:'13800',first_name:'Sample',last_name:'Tenant'};
+  const run=async ({fallback=false, bankRows=[], balance='13800', statement={}, failBank=false}={})=>{
+    let wideQueries=0;
+    const pool={execute:async (sql,params)=>{
+      if(sql.includes('FROM xero_browser_binding')) return [[{ui_org_slug:'verified-org',xero_tenant_id:TENANT,connected_tenant_id:TENANT}]];
+      if(sql.includes('FROM xero_account_map')) return [[{bank_account_id:'10',tenafy_account_setting_id:'20',currency:'HKD'}]];
+      if(sql.includes('FROM currency')) return [[{id:'30',detail:{code:'HKD'}}]];
+      if(sql.includes('FROM invoice i')){
+        assert.ok(params.includes('1') && params.includes('30'));
+        if(sql.includes('p.deleted_at IS NULL AND 1=1')){
+          wideQueries++;
+          return [[{...exact,outstanding:balance},{...exact,id:'101',first_name:'Other'}]];
+        }
+        if(failBank)throw Error('Invoice database unavailable');
+        return [bankRows];
+      }
+      return [[]];
+    }};
+    const body=input();
+    body.statement={...body.statement,payee:'Sample Tenant',...statement};
+    body.all_properties_fallback=fallback;
+    const data=await service.lookup(pool,'1',body);
+    return {data,wideQueries};
+  };
+  const normal=await run();
+  assert.equal(normal.data.all_properties_available,true);
+  assert.equal(normal.wideQueries,0);
+  const wide=await run({fallback:true});
+  assert.equal(wide.wideQueries,1);
+  assert.equal(wide.data.all_properties_searched,true);
+  assert.deepEqual(wide.data.candidates.map(row=>[row.id,row.match_basis]),[['100','outside_bank_scope']]);
+  assert.deepEqual((await run({fallback:true,balance:'13799'})).data.candidates,[]);
+  for(const refused of [
+    {bankRows:[exact]}, {failBank:true}, {statement:{direction:'spent'}}, {statement:{payee:''}},
+  ]){
+    assert.equal((await run({fallback:true,...refused})).wideQueries,0);
+  }
+});
