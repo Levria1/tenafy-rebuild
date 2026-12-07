@@ -109,19 +109,25 @@ async function prepare(pool,orgId,body,options={}) {
     [candidate.code,candidate.tenant_name,candidate.property_name,candidate.unit_name].filter(Boolean).join(' · ');
   const draftNotices=[];
   const bankText=utility ? [...new Set([statement.reference, statement.description].filter(Boolean))].join('\n') : bankDescription(statement);
-  if(!utility && statement.direction==='received' && /\b(?:rent|rental)\b/i.test(candidate.category || '')){
+  if(!utility && statement.direction==='received'){
     const [[invoice]]=await pool.execute(
       'SELECT note FROM invoice WHERE id=? AND org_id=? AND invoice_code=? AND deleted_at IS NULL',
       [candidate.id,orgId,candidate.code]
     );
     if(!invoice) fail('The invoice changed. Look up the bank line again.');
     const note=String(invoice.note || '').trim().replace(/\s+/g,' ');
-    const rentReference=[candidate.code,note].filter(Boolean).join(' ');
-    if(rentReference.length<=255) reference=rentReference;
-    else draftNotices.push('The invoice notes are too long for the Xero Reference. Review a short reference before filling.');
-    if(!note) draftNotices.push('No rent period is recorded in the Tenafy invoice notes. Check the reference before filling.');
-    description=rentReference;
-    if(!bankText) draftNotices.push('Check Xero’s statement Description and add the bank text if available.');
+    if(/\b(?:rent|rental)\b/i.test(candidate.category || '')){
+      const rentReference=[candidate.code,note].filter(Boolean).join(' ');
+      if(rentReference.length<=255) reference=rentReference;
+      else draftNotices.push('The invoice notes are too long for the Xero Reference. Review a short reference before filling.');
+      if(!note) draftNotices.push('No rent period is recorded in the Tenafy invoice notes. Check the reference before filling.');
+      description=rentReference;
+      if(!bankText) draftNotices.push('Check Xero’s statement Description and add the bank text if available.');
+    } else if (note) {
+      const withNote=[description,note].filter(Boolean).join('\n');
+      if([withNote,bankText].filter(Boolean).join('\n').length<=1000) description=withNote;
+      else draftNotices.push('The invoice notes are too long for the Xero Description. Review them in Tenafy before filling.');
+    }
   }
   description=[description,bankText].filter(Boolean).join('\n');
   const bankReferences=[...new Set([candidate.code,reference])];

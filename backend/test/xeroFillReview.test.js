@@ -34,6 +34,20 @@ test('rental drafts use invoice notes and the raw bank description and check bot
  existing=true;
  assert.equal((await prepare(...args)).path,'find_and_match');
 });
+test('stamp fee drafts include Tenafy invoice notes in Description and keep the invoice code in Reference',async()=>{
+ const value=current();
+ Object.assign(value.identity.statement,{direction:'received',description:'Bank remittance'});
+ value.candidates[0].category='Stamp Fee';
+ const pool={execute:async(_sql,args)=>{
+   assert.deepEqual(args,['1','1','INV1']);
+   return [[{note:'Stamp duty for synthetic agreement'}]];
+ }};
+ const prepared=await prepare(pool,'1',{candidate:{kind:'invoice',id:'1'}},{
+   lookup:async()=>value,getRemote:async()=>structuredClone(remote),
+ });
+ assert.equal(prepared.fields.reference,'INV1');
+ assert.match(prepared.fields.description,/Stamp duty for synthetic agreement\nBank remittance$/);
+});
 test('stale, incomplete, unselected and lease candidates cannot prepare a new transaction',async()=>{
  for(const c of [{kind:'lease',id:'1'},{kind:'invoice',id:'999'},{kind:'invoice',id:1}])await assert.rejects(run({candidate:c}));
  const incomplete=current();incomplete.source_status.accounting='unavailable';await assert.rejects(run({}, {lookup:async()=>incomplete}));
