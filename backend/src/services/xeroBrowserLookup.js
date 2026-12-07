@@ -112,6 +112,13 @@ function wiseShortNameHint(policy, statement) {
   return [...hint,...words];
 }
 
+function processorDepositHint(policy, statement) {
+  if (policy.mode !== 'name_and_reference' || statement.direction !== 'received' ||
+      !identity.isPaymentProcessor(policy.payee) || policy.references.length !== 1) return null;
+  const match = statement.description.match(/\/REMI\/Deposit\s+(?:Flat|Unit)\s+(\d{1,4}[A-Z]{0,3})\s+(LEA[\s#:-]*\d+)\s*(?=\/|$)/i);
+  return match && identity.normal(match[2]) === policy.references[0] ? match[1] : null;
+}
+
 function sourcesFor(mapping, statement) {
   const { bank_account_id: bank, account_setting_id: account, currency_id: currency } = mapping;
   const wide = mapping.all_properties_incoming && statement.direction === 'received';
@@ -166,7 +173,19 @@ function sourcesFor(mapping, statement) {
           AND LOWER(TRIM(t.last_name))=LOWER(?)`,
         params:short,
       },true);
-      return rows.map(r => ({ ...(hint ? {_property_unit:true} : {}), ...(short ? {_wise_short_name:true} : {}), _identity_names:identity.candidateNames(r), _identity_company:Number(r.type)===1, id: String(r.id), code: r.invoice_code, amount: Number(r.amount),
+      const depositUnit = !rows.length && processorDepositHint(policy,statement);
+      if (depositUnit) {
+        rows = await load({
+          sql:`LOWER(TRIM(u.name)) IN (LOWER(?),LOWER(CONCAT('Flat ',?)),LOWER(CONCAT('Unit ',?)))
+            AND LOWER(c.name) REGEXP '(^|[[:space:]])deposit([[:space:]]|$)'
+            AND EXISTS (SELECT 1 FROM leasing l WHERE l.id=i.leasing_id AND l.deleted_at IS NULL
+              AND l.tenant_id=i.tenant_id AND l.unit_id=i.unit_id AND REGEXP_LIKE(l.lease_no,?,'i'))`,
+          params:[depositUnit,depositUnit,depositUnit,policy.reference_pattern],
+        },true);
+      }
+      return rows.map(r => ({ ...(hint ? {_property_unit:true} : {}),
+        ...(depositUnit ? {_lease_deposit_reference:true} : short ? {_wise_short_name:true} : {}),
+        _identity_names:identity.candidateNames(r), _identity_company:Number(r.type)===1, id: String(r.id), code: r.invoice_code, amount: Number(r.amount),
         outstanding_minor: decimalMinor(r.outstanding, statement.digits), due_on: r.due_on,
         tenant_name: personOrCompanyName(r) || null, unit_name: r.unit_name, property_name: r.property_name,
         category: r.category, days_from_date: r.days_from_date }));
@@ -266,8 +285,10 @@ async function lookup(pool, orgId, body, options = {}) {
     ...trace.invoices.map(c => ({ ...c, kind: 'invoice', review_path: 'create_review' })),
     ...trace.leases.map(c => ({ ...c, kind: 'lease', review_path: 'staff_review' })),
     ...trace.accounting.map(c => ({ ...c, kind: 'accounting', review_path: c.xero_transaction_id ? 'find_and_match_review' : 'staff_review' })),
-  ].filter(c=>c._property_unit || c._wise_short_name || identity.matchesCandidate(policy,c)).map(c=>{
-    const {_identity_names,_identity_reference,_identity_company,_property_unit,_wise_short_name,...publicCandidate}=c;
+  ].filter(c=>c._property_unit || c._wise_short_name || c._lease_deposit_reference || identity.matchesCandidate(policy,c)).map(c=>{
+    const {_identity_names,_identity_reference,_identity_company,_property_unit,_wise_short_name,_lease_deposit_reference,...publicCandidate}=c;
+    if (_lease_deposit_reference) return {...publicCandidate,match_basis:'lease_deposit_reference',
+      reasons:['bank memo names the exact lease and unit, with one open deposit invoice at the full balance; review before filling']};
     if (_property_unit) return {...publicCandidate,match_basis:'property_unit', review_path:'create_review',
       reasons:['exact property and unit, with one open invoice at this balance; confirm payer']};
     if (_wise_short_name) return {...publicCandidate,match_basis:'wise_short_name',

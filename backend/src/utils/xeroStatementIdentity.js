@@ -143,4 +143,4 @@ function matchesCandidate(policy,candidate) {
   }
   return true;
 }
-module.exports={identityFor,identitySql,tenantNameColumns,candidateNames,matchesCandidate,candidateNameMatch,nameForms,normal};
+module.exports={identityFor,identitySql,tenantNameColumns,candidateNames,matchesCandidate,candidateNameMatch,nameForms,normal,isPaymentProcessor};

@@ -200,3 +200,26 @@ test('Wise split first name fallback uses only a confirmed rent reference and a 
   assert.equal((await execute({reference:'Rent - Another 5B'})).calls.length,1);
   assert.equal((await execute({},[invoice],{...mapping,all_properties_incoming:false})).calls.length,1);
 });
+
+test('a processor memo can match one deposit invoice by exact lease, unit and balance within the mapped bank', async () => {
+  const mapping={bank_account_id:null,currency_id:'30',account_setting_id:'20'};
+  const prefix='/ORDP/Wise Payments Hong Kong Limited/BREF/tracking/REMI/';
+  const invoice={id:'100',invoice_code:'TRIV12345',amount:'13800',outstanding:'13800'};
+  const run=async (memo,overrides={},results=[invoice])=>{
+    const statement=service.validateStatement({...input().statement,description:prefix+memo,...overrides});
+    const calls=[];
+    const pool={execute:async (sql,params)=>{calls.push({sql,params});return [calls.length===2?results:[]];}};
+    return {rows:await service.sourcesFor(mapping,statement).fetchInvoices(pool,'1',statement),calls};
+  };
+  const matched=await run('Deposit Flat 4A LEA1234');
+  assert.equal(matched.rows[0]._lease_deposit_reference,true);
+  assert.match(matched.calls[1].sql,/bank_history\.account_setting_id=\?/);
+  assert.match(matched.calls[1].sql,/l\.id=i\.leasing_id.*[\s\S]*REGEXP_LIKE\(l\.lease_no/);
+  assert.match(matched.calls[1].sql,/HAVING outstanding=\?.*LIMIT 2/);
+  assert.deepEqual(matched.calls[1].params.slice(-5,-2),['4A','4A','4A']);
+  assert.equal((await run('Deposit LEA1234')).calls.length,1);
+  assert.equal((await run('Rent Flat 4A LEA1234')).calls.length,1);
+  assert.equal((await run('Deposit Flat 4A LEA1234',{reference:'TRIV12345'})).calls.length,1);
+  assert.equal((await run('Deposit Flat 4A LEA1234',{payee:'Other Person'})).calls.length,1);
+  assert.deepEqual((await run('Deposit Flat 4A LEA1234',{},[invoice,{...invoice,id:'101'}])).rows,[]);
+});
