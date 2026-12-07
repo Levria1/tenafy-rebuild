@@ -309,17 +309,27 @@ async function lookup(pool, orgId, body, options = {}) {
     widened = true;
     try {
       const invoices = await sourcesFor(scope,statement).fetchInvoices(pool,orgId,statement);
-      candidates = invoices.filter(invoice=>{
-        if (invoice.outstanding_minor!==statement.amount_minor) return false;
-        if (invoice._lease_deposit_reference) return true;
+      const exact = [];
+      const partial = [];
+      for (const invoice of invoices) {
+        if (invoice.outstanding_minor !== statement.amount_minor) continue;
         const candidate = {...invoice,kind:'invoice'};
-        const exactReference = policy.references.includes(identity.normal(invoice.code));
-        const exactName = policy.payee && identity.candidateNameMatch(policy,candidate)==='exact';
-        return identity.matchesCandidate(policy,candidate) && (exactName || exactReference);
-      }).map(invoice=>{
+        const nameMatch = policy.payee && identity.candidateNameMatch(policy,candidate);
+        const referenceMatch = policy.references.includes(identity.normal(invoice.code));
+        if (invoice._lease_deposit_reference || (identity.matchesCandidate(policy,candidate) && (nameMatch==='exact' || referenceMatch))) {
+          exact.push(invoice);
+        } else if (nameMatch==='partial' && identity.matchesCandidate(policy,candidate)) {
+          partial.push(invoice);
+        }
+      }
+      // The invoice query returns at most ten rows. A full page cannot
+      // establish that a partial-name candidate is unique.
+      const usePartial = !exact.length && partial.length===1 && invoices.length<10;
+      candidates = (usePartial ? partial : exact).map(invoice=>{
         const {_identity_names,_identity_company,_property_unit,_wise_short_name,_lease_deposit_reference,...candidate}=invoice;
-        return {...candidate,kind:'invoice',review_path:'create_review',match_basis:'outside_bank_scope',
-          reasons:['exact open balance and payer, invoice or lease reference · outside the bank’s usual properties']};
+        return {...candidate,kind:'invoice',review_path:'create_review',match_basis:usePartial?'partial_name':'outside_bank_scope',
+          reasons:[usePartial?'exact open balance and partial payer name · confirm the payer and invoice':
+            'exact open balance and payer, invoice or lease reference · outside the bank’s usual properties']};
       });
     } catch {
       trace.errors.invoices = true;

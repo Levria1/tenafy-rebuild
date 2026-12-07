@@ -226,7 +226,7 @@ test('a processor memo can match one deposit invoice by exact lease, unit and ba
 
 test('an explicit wider search only follows a complete empty incoming search and requires strong invoice evidence', async () => {
   const exact={id:'100',invoice_code:'TRIV12345',amount:'13800',outstanding:'13800',first_name:'Sample',last_name:'Tenant'};
-  const run=async ({fallback=false, bankRows=[], balance='13800', statement={}, failBank=false}={})=>{
+  const run=async ({fallback=false, bankRows=[], balance='13800', statement={}, failBank=false, outsideRows}={})=>{
     let wideQueries=0;
     const pool={execute:async (sql,params)=>{
       if(sql.includes('FROM xero_browser_binding')) return [[{ui_org_slug:'verified-org',xero_tenant_id:TENANT,connected_tenant_id:TENANT}]];
@@ -236,7 +236,7 @@ test('an explicit wider search only follows a complete empty incoming search and
         assert.ok(params.includes('1') && params.includes('30'));
         if(sql.includes('p.deleted_at IS NULL AND 1=1')){
           wideQueries++;
-          return [[{...exact,outstanding:balance},{...exact,id:'101',first_name:'Other'}]];
+          return [outsideRows ?? [{...exact,outstanding:balance},{...exact,id:'101',first_name:'Other'}]];
         }
         if(failBank)throw Error('Invoice database unavailable');
         return [bankRows];
@@ -257,6 +257,15 @@ test('an explicit wider search only follows a complete empty incoming search and
   assert.equal(wide.data.all_properties_searched,true);
   assert.deepEqual(wide.data.candidates.map(row=>[row.id,row.match_basis]),[['100','outside_bank_scope']]);
   assert.deepEqual((await run({fallback:true,balance:'13799'})).data.candidates,[]);
+  const payer={payee:'Sample Junior Tenant Smith'};
+  const partial={...exact,first_name:'Samuel Junior Tenant',last_name:'Smith'};
+  const outside=await run({fallback:true,statement:payer,outsideRows:[partial]});
+  assert.deepEqual(outside.data.candidates.map(row=>[row.id,row.match_basis]),[['100','partial_name']]);
+  const duplicate=await run({fallback:true,statement:payer,outsideRows:[partial,{...partial,id:'102'}]});
+  assert.deepEqual(duplicate.data.candidates,[]);
+  const complete={...exact,id:'103',first_name:'Sample Junior Tenant',last_name:'Smith'};
+  const preferred=await run({fallback:true,statement:payer,outsideRows:[partial,complete]});
+  assert.deepEqual(preferred.data.candidates.map(row=>[row.id,row.match_basis]),[['103','outside_bank_scope']]);
   for(const refused of [
     {bankRows:[exact]}, {failBank:true}, {statement:{direction:'spent'}}, {statement:{payee:''}},
   ]){
