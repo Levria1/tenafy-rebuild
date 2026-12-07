@@ -127,13 +127,12 @@ router.get('/callback', async (req, res) => {
     // Exchange code → tokens.
     const tokens = await xeroClient.exchangeCodeForTokens(String(code));
 
-    // Discover which Xero org the user authorized. Pick the first (most users
-    // have exactly one); multi-tenant Xero-orgs-per-Tenafy-org is out of scope.
+    // Reauthorisation can return multiple Xero organisations. Keep the
+    // current organisation when refreshing consent for a new scope.
     const connections = await xeroClient.listConnections(tokens.access_token);
     if (!connections || connections.length === 0) {
       return res.redirect('/settings/integrations?xero_error=no_connections');
     }
-    const xeroTenant = connections[0];
 
     // Persist. The pool for this org is on req.pool — but since this route
     // isn't authenticated via the normal middleware, we need to grab the
@@ -141,6 +140,13 @@ router.get('/callback', async (req, res) => {
     // uses for cross-cutting jobs.
     const { getOrgPool } = require('../config/poolRegistry');
     const pool = await getOrgPool(orgId);
+    const current = await xeroClient.getConnection(pool, orgId);
+    const xeroTenant = current
+      ? connections.find(connection => connection.tenantId === current.xero_tenant_id)
+      : connections[0];
+    if (!xeroTenant) {
+      return res.redirect('/settings/integrations?xero_error=authorise_the_current_xero_organisation');
+    }
 
     await xeroClient.saveConnection(pool, orgId, {
       xero_tenant_id:   xeroTenant.tenantId,
