@@ -4,7 +4,7 @@ const { authenticate, requirePermission } = require('../middleware/auth');
 const { logActivity } = require('../utils/activityLog');
 
 const { generateInvoiceCode } = require('../utils/sequenceCode');
-const { computeRentInvoiceAmount, inclusiveDays } = require('../utils/rentProrata');
+const { computeRentInvoiceAmount, inclusiveDays, lastBillableNight } = require('../utils/rentProrata');
 const { advanceInvoiceDate, periodEndFor } = require('../utils/invoiceSchedule');
 const { rentPeriodNote } = require('../utils/rentPeriodNote');
 const { generateInvoicePdfBuffer } = require('./pdf');
@@ -42,12 +42,14 @@ async function resolvePublishAmount(pool, { leasing_id, due_date, fallbackAmount
     return { amount: fullRent, prorated: false, days: null, periodStart, periodEnd: null };
   }
 
-  const periodEnd = periodEndFor(periodStart, lease.invoicing, lease.due_day);
+  const naturalPeriodEnd = periodEndFor(periodStart, lease.invoicing, lease.due_day);
+  const lastNight = lastBillableNight(lease.end_date);
+  const periodEnd = lastNight < naturalPeriodEnd ? lastNight : naturalPeriodEnd;
   const prorated = computeRentInvoiceAmount({
     rent: fullRent,
     invoicing: lease.invoicing,
     periodStart,
-    periodEnd,
+    periodEnd: naturalPeriodEnd,
     leaseEnd: lease.end_date,
   });
 
@@ -55,11 +57,8 @@ async function resolvePublishAmount(pool, { leasing_id, due_date, fallbackAmount
     return { error: 'Lease has already ended before this period — no invoice should be published', periodStart, periodEnd };
   }
 
-  // Was this period actually shortened? Compare against fullRent.
-  const wasProrated = Math.round(prorated * 100) !== Math.round(fullRent * 100);
-  const days = wasProrated
-    ? inclusiveDays(periodStart, new Date(lease.end_date))
-    : null;
+  const wasProrated = lastNight < naturalPeriodEnd;
+  const days = wasProrated ? inclusiveDays(periodStart, lastNight) : null;
 
   return { amount: prorated, prorated: wasProrated, days, periodStart, periodEnd };
 }
@@ -442,6 +441,7 @@ router.post('/publish', authenticate, requirePermission('LANDLORD/INVOICE_CREATE
           dueDay: leaseRow.due_date,
           leaseStart: leaseRow.start_date,
           leaseEnd: leaseRow.end_date,
+          checkoutExclusive: true,
         });
       }
     }

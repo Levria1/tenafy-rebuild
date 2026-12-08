@@ -234,7 +234,7 @@ async function generateRecurringInvoicesForOrg(pool, orgId) {
       while (iterations < 50) {
         const nextDueDate = advanceInvoiceDate(cursor, lease.invoicing, lease.due_date);
         const nextDueDateStr = toDateString(nextDueDate);
-        if (lease.end_date && nextDueDate > new Date(lease.end_date)) break;
+        if (lease.end_date && nextDueDate >= new Date(lease.end_date)) break;
 
         // "Has this period's RENT already been billed?" — two things had to change.
         //
@@ -331,6 +331,7 @@ async function generateRecurringInvoicesForOrg(pool, orgId) {
                dueDay: lease.due_date,
                leaseStart: lease.start_date,
                leaseEnd: lease.end_date,
+               checkoutExclusive: true,
              })]
           );
 
