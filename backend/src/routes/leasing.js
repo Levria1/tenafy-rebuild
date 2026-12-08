@@ -1339,7 +1339,7 @@ router.post('/', authenticate, requirePermission('LANDLORD/LEASING_CREATE'), asy
         let count = 0;
 
         while (count < MAX_INVOICES) {
-          if (end_date && cursor > new Date(end_date)) break;
+          if (end_date && cursor >= new Date(end_date)) break;
           const dateStr = cursor.toISOString().split('T')[0];
           const isPast = cursor.getTime() <= todayMs;
 
@@ -1362,10 +1362,12 @@ router.post('/', authenticate, requirePermission('LANDLORD/LEASING_CREATE'), asy
           if (isPast) {
             createdInvoices.push(await createOneInvoice(dateStr, mark_past_paid ? 1 : 0, thisAmount, rentPeriodNote({
               dueOn: dateStr, invoicing, dueDay: due_date, leaseStart: start_date, leaseEnd: end_date,
+              checkoutExclusive: true,
             })));
           } else {
             createdInvoices.push(await createOneInvoice(dateStr, 0, thisAmount, rentPeriodNote({
               dueOn: dateStr, invoicing, dueDay: due_date, leaseStart: start_date, leaseEnd: end_date,
+              checkoutExclusive: true,
             })));
             break;
           }
@@ -1816,7 +1818,8 @@ async function computeRemainingScheduledInvoices(pool, orgId, lease) {
       invoicing: lease.invoicing,
       periodStart: next,
       periodEnd,
-      leaseEnd: originalEnd,          // ORIGINAL end -> full months, no early proration
+      leaseEnd: originalEnd,
+      includeLeaseEnd: true,          // preserve the original term for early move-out billing
     });
 
     // Idempotent: never offer a RENT invoice that already exists for this due
@@ -2294,7 +2297,7 @@ router.post('/:id/confirm', authenticate, requirePermission('LANDLORD/LEASING_ED
         let cursor = new Date(firstDate);
         let count = 0;
         while (count < MAX_INVOICES) {
-          if (lease.end_date && cursor > new Date(lease.end_date)) break;
+          if (lease.end_date && cursor >= new Date(lease.end_date)) break;
           const dateStr = cursor.toISOString().split('T')[0];
           const isPast = cursor.getTime() <= todayMs;
           const nextCursor = advanceInvoiceDate(cursor, lease.invoicing, lease.due_date);
@@ -2308,6 +2311,7 @@ router.post('/:id/confirm', authenticate, requirePermission('LANDLORD/LEASING_ED
           await createOneInvoice(dateStr, 0, thisAmount, rentPeriodNote({
             dueOn: dateStr, invoicing: lease.invoicing, dueDay: lease.due_date,
             leaseStart: lease.start_date, leaseEnd: lease.end_date,
+            checkoutExclusive: true,
           }));
           if (!isPast) break;
           cursor = nextCursor;

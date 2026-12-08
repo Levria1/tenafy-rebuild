@@ -212,7 +212,8 @@ test('invoice PDF derives a Rental Income description when note is missing', asy
   assert.match(doc.drawn.join('\n'), /Rental payment for Sept\. 1 - 30, 2026/);
 });
 
-test('scheduler insert passes a rent period note', async () => {
+test('scheduler bills and describes only the final night before checkout', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-01-31T04:00:00Z') });
   const scheduler = require('../src/services/scheduler');
   const emailService = require('../src/services/emailService');
   emailService.sendInvoiceToLandlord = async () => null;
@@ -223,14 +224,14 @@ test('scheduler insert passes a rent period note', async () => {
       const s = sql.replace(/\s+/g, ' ');
       if (/FROM leasing l JOIN unit u/.test(s)) {
         return [[{
-          id: 'L-1', tenant_id: 'T-1', unit_id: 'U-1', price: 10000, invoicing: '30',
-          due_date: 1, start_date: '2026-08-01', end_date: null, currency_id: 'C-1',
+          id: 'L-1', tenant_id: 'T-1', unit_id: 'U-1', price: 8500, invoicing: '30',
+          due_date: 30, start_date: '2027-01-30', end_date: '2027-03-01', currency_id: 'C-1',
           booking_platform_id: null, sales_agent_id: null, property_id: 'P-1',
           property_name: 'Property', unit_name: '1A',
         }]];
       }
       if (/FROM category_setting/.test(s)) return [[{ id: 'RENT' }]];
-      if (/SELECT due_on FROM invoice/.test(s)) return [[{ due_on: '2026-09-01' }]];
+      if (/SELECT due_on FROM invoice/.test(s)) return [[{ due_on: '2027-01-30' }]];
       if (/SELECT id FROM invoice/.test(s)) return [[]];
       if (/FROM lease_revision/.test(s)) return [[]];
       if (/FROM sequence/.test(s)) return [[]];
@@ -245,7 +246,25 @@ test('scheduler insert passes a rent period note', async () => {
   await scheduler.generateRecurringInvoicesForOrg(pool, ORG);
   assert.equal(inserted.length, 1);
   assert.match(inserted[0].sql, /\bnote\b/);
-  assert.equal(inserted[0].params.at(-1), 'Rental payment for Oct. 1 - 31, 2026');
+  assert.equal(inserted[0].params[7], 280);
+  assert.equal(inserted[0].params[8], '2027-02-28');
+  assert.equal(inserted[0].params.at(-1), 'Rental payment for Feb. 28, 2027');
+});
+
+test('manual preview reports one night and its last billable date', async () => {
+  const invoice = require('../src/routes/invoice');
+  const route = invoice.stack.find(layer => layer.route?.path === '/publish-preview');
+  const handler = route.route.stack.at(-1).handle;
+  const pool = {
+    execute: async () => [[{ amount: '8500', invoicing: 'monthly', due_day: 30, end_date: '2027-03-01' }]],
+  };
+  let body;
+  await handler({ query: { leasing_id: 'L-1', due_date: '2027-02-28' }, pool }, {
+    json: (value) => { body = value; },
+  });
+  assert.deepEqual(body, { code: 200, data: {
+    amount: 280, prorated: true, days: 1, period_start: '2027-02-28', period_end: '2027-02-28',
+  } });
 });
 
 test('the four rent invoice insert sites wire a note column and rentPeriodNote', () => {

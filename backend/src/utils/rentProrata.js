@@ -4,14 +4,14 @@
  *
  * Rule (from the user, Apr 2026):
  *   Only the LAST period of a lease may be prorated — when lease.end_date
- *   falls before the period's natural end.
+ *   leaves fewer billable nights than a full period. Checkout day is excluded.
  *
- *   days_stayed   = lease.end_date - (period_start - 1)      // inclusive count
+ *   nights_stayed = checkout_date - period_start
  *   daily_rate    = rent × (periods_per_year / 365)
  *   raw_amount    = daily_rate × days_stayed
  *   final_amount  = Math.round(raw_amount / 10) × 10         // nearest $10, half-up
  *
- *   Example: monthly rent $16,800, lease ends June 10, current period starts
+ *   Example: monthly rent $16,800, checkout is June 11, current period starts
  *   June 1. days_stayed = 10. daily = 16800×12/365 = 552.3288. raw = 5523.29.
  *   Rounded to nearest 10 = $5,520.
  */
@@ -58,6 +58,12 @@ function toDateOnly(d) {
   return new Date(Date.UTC(y, (m || 1) - 1, day || 1));
 }
 
+function lastBillableNight(checkoutDate) {
+  const lastNight = toDateOnly(checkoutDate);
+  lastNight.setUTCDate(lastNight.getUTCDate() - 1);
+  return lastNight;
+}
+
 /**
  * Compute the amount for one rent invoice.
  *
@@ -67,11 +73,12 @@ function toDateOnly(d) {
  * @param {Date|string}   opts.periodStart - this invoice's due date (period start)
  * @param {Date|string}   opts.periodEnd   - last day of this invoice's period
  *                                            (i.e. day before the next due date)
- * @param {Date|string|null} opts.leaseEnd - the lease end_date (nullable)
+ * @param {Date|string|null} opts.leaseEnd - checkout date (nullable)
+ * @param {boolean} opts.includeLeaseEnd - preserve the original term for early move-out billing
  * @returns {number|null} rounded amount, or null if the lease ended before this
  *                        period started (caller should skip issuing the invoice)
  */
-function computeRentInvoiceAmount({ rent, invoicing, periodStart, periodEnd, leaseEnd }) {
+function computeRentInvoiceAmount({ rent, invoicing, periodStart, periodEnd, leaseEnd, includeLeaseEnd = false }) {
   const fullAmount = Number(rent) || 0;
   if (!fullAmount) return 0;
 
@@ -80,7 +87,7 @@ function computeRentInvoiceAmount({ rent, invoicing, periodStart, periodEnd, lea
 
   const pStart = toDateOnly(periodStart);
   const pEnd   = toDateOnly(periodEnd);
-  const end    = toDateOnly(leaseEnd);
+  const end    = includeLeaseEnd ? toDateOnly(leaseEnd) : lastBillableNight(leaseEnd);
 
   // Lease ends on/after period end → full period
   if (end >= pEnd) return fullAmount;
@@ -99,4 +106,4 @@ function computeRentInvoiceAmount({ rent, invoicing, periodStart, periodEnd, lea
   return Math.round(raw / 10) * 10;
 }
 
-module.exports = { computeRentInvoiceAmount, periodsPerYear, inclusiveDays };
+module.exports = { computeRentInvoiceAmount, periodsPerYear, inclusiveDays, lastBillableNight };

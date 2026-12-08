@@ -18,7 +18,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { advanceInvoiceDate, periodEndFor } = require('../src/utils/invoiceSchedule');
+const { advanceInvoiceDate, periodEndFor, calcNextInvoiceDate } = require('../src/utils/invoiceSchedule');
 const { computeRentInvoiceAmount } = require('../src/utils/rentProrata');
 
 const d = (s) => new Date(`${s}T00:00:00Z`);
@@ -92,9 +92,30 @@ test('a period is one month long, so the final prorata is not doubled', () => {
 
   const oct = advanceInvoiceDate(sep, '30', 31);
   assert.strictEqual(f(oct), '2026-10-31');
-  // Now a real final stub: 31 Oct to 1 Nov, two days of a 12,000 rent.
+  // Checkout on 1 November leaves one billable night, on 31 October.
   assert.strictEqual(computeRentInvoiceAmount({
     rent: 12000, invoicing: '30', periodStart: oct,
     periodEnd: periodEndFor(oct, '30', 31), leaseEnd: '2026-11-01',
-  }), 790);
+  }), 390);
+});
+
+test('manual publish offers the clamped February due date for a short lease', () => {
+  const lease = { invoicing: 'monthly', amount: '8500', due_date: 30, end_date: '2027-03-01' };
+  assert.strictEqual(calcNextInvoiceDate('2027-01-30', lease, d('2026-12-08')), '2027-02-28');
+  assert.strictEqual(calcNextInvoiceDate('2027-02-28', lease, d('2027-02-28')), null);
+});
+
+test('manual publish keeps the configured due day when advancing missed periods', () => {
+  const lease = { invoicing: 'monthly', amount: '8500', due_date: 30, end_date: '2027-04-01' };
+  assert.strictEqual(calcNextInvoiceDate('2027-01-30', lease, d('2027-03-01')), '2027-03-30');
+});
+
+test('checkout day is excluded from the final rent charge and never starts a bill', () => {
+  const rent = { rent: 8500, invoicing: 'monthly', periodStart: '2027-02-28', periodEnd: '2027-03-29' };
+  assert.strictEqual(computeRentInvoiceAmount({ ...rent, leaseEnd: '2027-03-01' }), 280);
+  assert.strictEqual(computeRentInvoiceAmount({ ...rent, leaseEnd: '2027-02-28' }), null);
+  assert.strictEqual(computeRentInvoiceAmount({ ...rent, leaseEnd: '2027-03-30' }), 8500);
+  assert.strictEqual(computeRentInvoiceAmount({ ...rent, leaseEnd: '2027-03-01', includeLeaseEnd: true }), 560);
+  const lease = { invoicing: 'monthly', amount: '8500', due_date: 30, end_date: '2027-02-28' };
+  assert.strictEqual(calcNextInvoiceDate('2027-01-30', lease, d('2026-12-08')), null);
 });
