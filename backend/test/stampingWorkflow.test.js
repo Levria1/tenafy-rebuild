@@ -93,14 +93,22 @@ test('review edits preserve document identity, remove stale estimates and do not
   assert.throws(()=>w.reviewedPayload(base,{tenants:[{english_name:'A',id_no:'X1234',id_type:'passport',role:'forged'}]}));
 });
 
-test('short monthly leases use the full signed total and require review for partial months',()=>{
+test('short fixed monthly leases prefill total rent using the signed term and prorate the remainder',()=>{
   const ctx = context('501');
   ctx.request.term_end = '2027-03-01';
   ctx.request.term_start = '2027-01-30';
+  ctx.request.term_stamp_end = '2027-02-28';
+  ctx.lease.price = 8500;
   const draft = w.buildWorkstationPayload(ctx);
   assert.equal(draft.rent.field, 'total');
-  assert.equal(draft.rent.amount, null);
-  assert.ok(draft.warnings.some(warning => warning.code === 'total_rent_required'));
+  // Jan 30 to Feb 27 is one clamped month. Feb 28 adds HK$280 in prorated rent.
+  assert.equal(draft.rent.amount, 8780);
+  assert.ok(!draft.warnings.some(warning => warning.code === 'total_rent_required'));
+
+  ctx.lease.credits = 1;
+  const adjusted = w.buildWorkstationPayload(ctx);
+  assert.equal(adjusted.rent.amount, null);
+  assert.ok(adjusted.warnings.some(warning => warning.code === 'total_rent_required'));
 
   const base = payload();
   for (const end of ['2027-01-01', '2027-11-30']) {

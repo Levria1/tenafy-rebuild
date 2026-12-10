@@ -12,6 +12,8 @@
  * The duty here is a cross-check only. The IRD payment notice is the real figure.
  */
 
+const { computeRentInvoiceAmount } = require('../utils/rentProrata');
+
 function trimOrNull(value) {
   if (value == null) return null;
   const text = String(value).trim();
@@ -197,6 +199,25 @@ function computeTerm(request, lease, warnings = []) {
   return { start, end, months, exceeds_one_year: Boolean(end && threshold && end > threshold), period_recorded: periodRecorded };
 }
 
+function shortMonthlyTermTotal(monthlyRent, term) {
+  const start = parseDate(term.start);
+  const end = parseDate(term.end);
+  if (!start || !end || formatDate(start) !== term.start || formatDate(end) !== term.end || end < start) return null;
+
+  let fullMonths = 0;
+  while (addDays(addMonths(start, fullMonths + 1), -1) <= end) fullMonths++;
+  const remainder = computeRentInvoiceAmount({
+    rent: monthlyRent,
+    invoicing: 'monthly',
+    periodStart: addMonths(start, fullMonths),
+    periodEnd: addDays(addMonths(start, fullMonths + 1), -1),
+    leaseEnd: end,
+    // The signed stamping end is the last day of the term, like monthSpan above.
+    includeLeaseEnd: true,
+  });
+  return money(monthlyRent * fullMonths + (remainder ?? 0));
+}
+
 function computeRent(lease, term, revisions = [], warnings = []) {
   const price = numeric(lease && lease.price);
   const amount = numeric(lease && lease.amount);
@@ -226,6 +247,10 @@ function computeRent(lease, term, revisions = [], warnings = []) {
   const credits = numeric(lease && lease.credits);
   const hasCredits = credits != null && credits > 0;
   if (hasCredits) addWarning(warnings, 'lease_has_credits', 'Lease has credits and may include rent-free or adjusted rent.');
+  if (monthlyRent > 0 && term.exceeds_one_year === false && term.period_recorded &&
+      totalRent == null && !hasRentChange && !hasCredits) {
+    totalRent = shortMonthlyTermTotal(monthlyRent, term);
+  }
 
   let field = null;
   let stampAmount = null;
