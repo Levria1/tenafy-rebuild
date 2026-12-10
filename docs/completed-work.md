@@ -18,6 +18,11 @@ Track all changes made per session. Update at the end of each session.
 
 ---
 
+## Session: Retry an unfiled stamping attempt (2026-12-10)
+
+- Staff can return a review or verification job to Ready after checking eTAX for a draft, submitted application or payment. Tenafy records who confirmed the retry, revokes the previous launch and session, and keeps the attempt history.
+- Recorded filing references, payments and certificates prevent another preparation. A completed certificate remains viewable with the recorded filing details.
+
 ## Session: Build helper support for ten enabled bank accounts (2026-11-20)
 
 - Owner selected the ten enabled Xero mappings; twenty Ignore entries untouched.

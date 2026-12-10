@@ -7,7 +7,7 @@ import { stamping } from '../lib/api';
 const { Text } = Typography;
 const labels = { ready: 'Ready', preparing: 'Preparing', review_ready: 'Review in eTAX', verification_required: 'Verification needed', submission_pending: 'Submitting — verify before retry', payment_pending: 'Awaiting payment', uncertain: 'Verify in IRD', failed: 'Preparation stopped', stamped: 'Stamped' };
 const running = ['preparing', 'review_ready', 'verification_required', 'submission_pending', 'payment_pending'];
-const mutable = job => !job || (!job.remote_queued && ['ready', 'failed'].includes(job.status));
+const mutable = job => !job || (!job.filing_recorded && !job.remote_queued && ['ready', 'failed'].includes(job.status));
 const jobLabel = job => job.remote_queued ? 'Queued on TaneStaff' : (labels[job.status] || job.status);
 const field = (name, label, required = true, component = <Input />) => (
   <Col xs={24} sm={12} key={JSON.stringify(name)}><Form.Item name={name} label={label} rules={required ? [{ required: true, message: 'Required' }] : []}>{component}</Form.Item></Col>
@@ -110,10 +110,29 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
   };
   const markUncertain = () => Modal.confirm({
     title: 'Stop automatic processing and verify in IRD?',
-    content: 'Close the helper first. This revokes its job access. It does not cancel any IRD application or payment. Check that existing application and attach its certificate here; do not start a fresh filing.',
+    content: 'Close the helper first. Tenafy will revoke its job access. Check eTAX for a saved draft, submitted application or payment before deciding how to continue.',
     onOk: async () => {
       const res = await stamping.markUncertain(job.id);
       setJob(res.data.data); onChange?.(res.data.data);
+    },
+  });
+  const confirmNoFiling = () => Modal.confirm({
+    title: 'Confirm no IRD filing and allow a retry?',
+    content: 'Close the old eTAX window. Only continue after you have checked eTAX and confirmed there is no saved draft, submitted application or payment for this contract. Tenafy will keep the previous attempt in its history.',
+    okText: 'Confirm no filing and retry',
+    onOk: async () => {
+      try {
+        const res = await stamping.confirmNoFiling(job.id, Number(job.version));
+        setJob(res.data.data); onChange?.(res.data.data);
+        setConfirmed(false);
+        setLaunchUri('');
+        setCertificate(null);
+        certForm.resetFields();
+        message.success('Job reset. Review the details before preparing it again.');
+      } catch (e) {
+        message.error(e.response?.data?.message || 'Unable to reset this job. Reload the stamping details.');
+        throw e;
+      }
     },
   });
   const locked = !mutable(job);
@@ -129,12 +148,19 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
           <Button onClick={() => openPdf(() => stamping.document(requestId)).catch(() => message.error('Unable to open signed PDF.'))}>Review signed PDF</Button>
           {job && <Tag color={job.status === 'stamped' ? 'green' : 'blue'}>{jobLabel(job)}</Tag>}
           {job?.instrument_reference && <Text>IRD reference: {job.instrument_reference}</Text>}
-          {job?.amount_due != null && <Text>IRD amount: HK${Number(job.amount_due).toFixed(2)}</Text>}
+          {job?.certificate_number && <Text>Certificate: {job.certificate_number}</Text>}
+          {job?.amount_paid != null ? <Text>Paid: HK${Number(job.amount_paid).toFixed(2)}</Text>
+            : job?.amount_due != null && <Text>IRD amount: HK${Number(job.amount_due).toFixed(2)}</Text>}
           {job?.certificate_file_id && <Button onClick={() => openPdf(() => stamping.certificate(job.id)).catch(() => message.error('Unable to open certificate.'))}>View stamp certificate</Button>}
         </Space>
         {context.source_changed && <Alert type="warning" message="Contract data changed. Review the latest signed document before preparing again." style={{ marginBottom: 12 }} />}
         {!!context.payload?.warnings?.length && <Alert type="warning" showIcon message="Check the source details" description={<ul>{context.payload.warnings.map(w => <li key={w.code}>{w.message}</li>)}</ul>} style={{ marginBottom: 12 }} />}
-        {locked && <Alert type="info" showIcon message={job.remote_queued ? 'Waiting for TaneStaff to pick up this job' : 'This contract already has an attempt'} description={job.remote_queued ? 'The request expires after five minutes if it is not picked up.' : 'Continue in the Windows helper/IRD. Tenafy will not start another filing while this application may be submitted or paid.'} style={{ marginBottom: 12 }} />}
+        {locked && <Alert type="info" showIcon
+          message={job.status === 'stamped' ? 'Stamping is complete and locked' : job.remote_queued ? 'Waiting for TaneStaff to pick up this job' : 'This contract already has an attempt'}
+          description={job.status === 'stamped' ? 'You can view the recorded certificate and filing details.'
+            : job.remote_queued ? 'The request expires after five minutes if it is not picked up.'
+            : 'Check eTAX for a saved draft, submitted application or payment before preparing another attempt.'}
+          style={{ marginBottom: 12 }} />}
         <Form form={form} layout="vertical" disabled={locked}>
           <Row gutter={16}>
             {field('signed_on', 'Execution date on signed agreement', true, <Input type="date" />)}
@@ -179,6 +205,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
             catch { message.error('Check the area/address and required details before exporting XML.'); }
           }}>Export IRD XML</Button>
           {running.includes(job.status) && <Button danger onClick={markUncertain}>Verify existing application</Button>}
+          {job.can_retry_without_filing && <Button onClick={confirmNoFiling}>Confirm no filing and retry</Button>}
         </Space>}
         {job && ['review_ready','payment_pending','uncertain'].includes(job.status) && <div style={{marginTop:20,borderTop:'1px solid #eee',paddingTop:12}}>
           <Text strong>Record an existing stamp certificate</Text>

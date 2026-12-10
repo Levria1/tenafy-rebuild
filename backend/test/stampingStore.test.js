@@ -100,6 +100,10 @@ test('synthetic organisation: migration twice, signed-document launch, review-on
   assert.equal((await attach(staffCertificate,staffUpload)).status,200);
   assert.equal((await event(session,'review_ready',{amount_due:'570'})).status,401);
   assert.equal((await launch('500')).status,409);
+  assert.equal(done.body.data.can_retry_without_filing,false);
+  assert.equal((await attach(staffCertificate,staffUpload,'IRNCHANGED','CERTCHANGED')).status,409);
+  const confirmNoFiling=(id,version)=>call('POST',`/jobs/${id}/confirm-no-filing`,{confirmed_no_filing:true,version});
+  assert.equal((await confirmNoFiling(jobId,done.body.data.version)).status,409);
   const [[files]]=await pool.query('SELECT COUNT(*) AS n,MIN(is_private) AS private_flag FROM file');assert.equal(Number(files.n),1);assert.equal(Number(files.private_flag),1);
   assert.equal(fs.readdirSync(dir).length,1);
   const foreign=await fetch(base+`/jobs/${jobId}/certificate`,{headers:{...staff,'x-staff-org':'2'}});assert.equal(foreign.status,404);
@@ -116,6 +120,29 @@ test('synthetic organisation: migration twice, signed-document launch, review-on
   const resetSession=resetClaim.body.data.session_token;
   const stopped=await call('POST',`/jobs/${reset.body.data.job.id}/uncertain`,{});assert.equal(stopped.status,200);
   assert.equal((await event(resetSession,'review_ready',{amount_due:'570'})).status,401);
+  const stoppedJob=stopped.body.data;
+  const resetPath=`/jobs/${stoppedJob.id}/confirm-no-filing`;
+  assert.equal(stoppedJob.can_retry_without_filing,true);
+  assert.equal((await call('POST',resetPath,{version:stoppedJob.version})).status,400);
+  assert.equal((await call('POST',resetPath,{version:stoppedJob.version,confirmed_no_filing:true},{...staff,'x-staff-role':'reader'})).status,403);
+  assert.equal((await call('POST',resetPath,{version:stoppedJob.version,confirmed_no_filing:true},{...staff,'x-staff-org':'2'})).status,404);
+  await pool.execute('UPDATE stamping_job SET instrument_reference=? WHERE id=?',['IRNALREADYFILED',stoppedJob.id]);
+  assert.equal((await confirmNoFiling(stoppedJob.id,stoppedJob.version)).status,409);
+  await pool.execute('UPDATE stamping_job SET instrument_reference=NULL WHERE id=?',[stoppedJob.id]);
+  const resetAttempts=await Promise.all([
+    confirmNoFiling(stoppedJob.id,stoppedJob.version),confirmNoFiling(stoppedJob.id,stoppedJob.version),
+  ]);
+  assert.deepEqual(resetAttempts.map(attempt=>attempt.status).sort(),[200,409]);
+  const readyAgain=resetAttempts.find(attempt=>attempt.status===200).body.data;
+  assert.equal(readyAgain.status,'ready');
+  assert.equal(readyAgain.remote_queued,false);
+  assert.equal(readyAgain.amount_due,null);
+  assert.equal(readyAgain.error_code,null);
+  const [resetAudit]=await pool.execute('SELECT status, actor_id FROM stamping_event WHERE job_id=? AND status=?',[stoppedJob.id,'no_filing_confirmed']);
+  assert.deepEqual(resetAudit.map(row=>[row.status,row.actor_id]),[['no_filing_confirmed','7']]);
+  const retry=await launch('502');
+  assert.equal(retry.status,200);
+  assert.equal(retry.body.data.job.id,stoppedJob.id);
   const workstationHeaders={Authorization:`Bearer ${workstationToken}`,'Content-Type':'application/json'};
   const poll=()=>call('POST','/companion/workstation/poll',{},workstationHeaders);
   const sendRemote=id=>launch(id,{},true);
@@ -137,8 +164,13 @@ test('synthetic organisation: migration twice, signed-document launch, review-on
   const remoteClaims=await Promise.all([remoteClaim(remoteJob),remoteClaim(remoteJob)]);
   assert.deepEqual(remoteClaims.map(result=>result.status).sort(),[200,409]);
   const remoteSession=remoteClaims.find(result=>result.status===200).body.data.session_token;
-  assert.equal((await event(remoteSession,'review_ready',{amount_due:'570'})).status,200);
+  const remoteReview=await event(remoteSession,'review_ready',{amount_due:'570'});
+  assert.equal(remoteReview.status,200);
   assert.equal((await event(remoteSession,'submission_pending')).status,409);
+  const resetReview=await confirmNoFiling(remoteJob.id,remoteReview.body.data.version);
+  assert.equal(resetReview.status,200);
+  assert.equal(resetReview.body.data.amount_due,null);
+  assert.equal((await event(remoteSession,'review_ready',{amount_due:'570'})).status,401);
   await poll();
   const expires=await sendRemote('506');assert.equal(expires.status,200);
   const expiredJob=(await poll()).body.data;

@@ -1,4 +1,4 @@
-const { newId, hash, isIrdReference, StampingError, transition } = require('./stampingWorkflow');
+const { newId, hash, isIrdReference, StampingError, transition, hasFilingRecord, canRetryWithoutFiling } = require('./stampingWorkflow');
 
 function decode(row) {
   return row ? { ...row, payload_json: typeof row.payload_json === 'string' ? JSON.parse(row.payload_json) : row.payload_json } : null;
@@ -55,7 +55,7 @@ async function prepare(pool, { orgId, requestId, signedFileId, userId, sourceHas
     const [[found]] = await conn.execute('SELECT id FROM stamping_job WHERE org_id = ? AND request_id = ? FOR UPDATE', [orgId, requestId]);
     if (!found) throw new StampingError('This signed PDF is already linked to another stamping request.', 409);
     const job = await get(conn, orgId, found.id, true);
-    if (!['ready', 'failed'].includes(job.status)) throw new StampingError('This contract already has a stamping attempt. Check its application/reference before starting another.', 409);
+    if (!['ready', 'failed'].includes(job.status) || hasFilingRecord(job)) throw new StampingError('This contract already has a stamping attempt. Check its application/reference before starting another.', 409);
     if (job.status === 'ready' && job.ticket_hash == null && Number(job.ticket_valid) === 1) {
       throw new StampingError('This contract is already queued on TaneStaff.', 409);
     }
@@ -72,7 +72,7 @@ async function claim(pool, { orgId, jobId, ticket, remoteVersion, sourceHash, ma
     const job = await get(conn, orgId, jobId, true);
     const matches = remoteVersion === undefined ? job.ticket_hash === hash(ticket)
       : job.ticket_hash == null && Number(job.version) === remoteVersion;
-    if (job.status !== 'ready' || !matches || Number(job.ticket_valid) !== 1) {
+    if (job.status !== 'ready' || hasFilingRecord(job) || !matches || Number(job.ticket_valid) !== 1) {
       throw new StampingError('This launch has expired or was already used. Check the job in Tenafy.', 409);
     }
     if (job.source_hash !== sourceHash) throw new StampingError('Contract details changed. Review and prepare this job again.', 409);
@@ -133,4 +133,18 @@ async function markUncertain(pool, orgId, jobId, userId) {
     return result;
   });
 }
-module.exports = { get, existing, list, nextRemote, prepare, claim, authorizeSession, advance, certificate, markUncertain };
+
+async function confirmNoFiling(pool, { orgId, jobId, userId, version }) {
+  return transaction(pool, async conn => {
+    const job = await get(conn, orgId, jobId, true);
+    if (Number(job.version) !== version) throw new StampingError('Stamping job changed. Reload it before continuing.', 409);
+    if (!canRetryWithoutFiling(job)) throw new StampingError('Only a job awaiting review or verification with no recorded IRD filing can be retried.', 409);
+    const result = await update(conn, job, {
+      status: 'ready', ticket_hash: null, ticket_expires_at: null, session_hash: null, amount_due: null, error_code: null,
+    });
+    await event(conn, orgId, job.id, 'no_filing_confirmed', { type: 'staff', id: userId });
+    return result;
+  });
+}
+
+module.exports = { get, existing, list, nextRemote, prepare, claim, authorizeSession, advance, certificate, markUncertain, confirmNoFiling };

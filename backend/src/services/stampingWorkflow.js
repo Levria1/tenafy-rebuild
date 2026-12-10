@@ -190,12 +190,24 @@ function validatePayload(p) {
   }
   return [...new Set(errors)];
 }
+function hasFilingRecord(job) {
+  return job.status === 'stamped' || Boolean(
+    job.instrument_reference || job.certificate_file_id || job.certificate_number || job.amount_paid != null
+  );
+}
+
+function canRetryWithoutFiling(job) {
+  return ['review_ready', 'uncertain'].includes(job.status) && !hasFilingRecord(job);
+}
+
 function publicJob(row) {
   if (!row) return null;
   const keys = ['id', 'org_id', 'request_id', 'signed_file_id', 'status', 'version', 'payload_hash', 'instrument_reference', 'amount_due', 'certificate_number', 'amount_paid', 'certificate_file_id', 'error_code', 'created_at', 'updated_at'];
   return {
     ...Object.fromEntries(keys.map(k => [k, row[k] ?? null])),
     remote_queued: row.status === 'ready' && row.ticket_hash == null && Number(row.ticket_valid) === 1,
+    filing_recorded: hasFilingRecord(row),
+    can_retry_without_filing: canRetryWithoutFiling(row),
   };
 }
-module.exports = { newId, hash, isIrdReference, StampingError, signCapability, readCapability, transition, buildWorkstationPayload, reviewedPayload, validatePayload, validateWorkstationPayload, publicJob };
+module.exports = { newId, hash, isIrdReference, StampingError, signCapability, readCapability, transition, buildWorkstationPayload, reviewedPayload, validatePayload, validateWorkstationPayload, hasFilingRecord, canRetryWithoutFiling, publicJob };

@@ -152,6 +152,16 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
   router.get('/workstation', read, handle(async (req, res) => success(res, workstation(req.user.orgId))));
   router.get('/jobs/:id', read, handle(async (req, res) => success(res, workflow.publicJob(await store.get(req.pool, req.user.orgId, req.params.id)))));
   router.post('/jobs/:id/uncertain', edit, handle(async (req, res) => success(res, workflow.publicJob(await store.markUncertain(req.pool, req.user.orgId, req.params.id, req.user.id)))));
+  router.post('/jobs/:id/confirm-no-filing', edit, handle(async (req, res) => {
+    const { confirmed_no_filing: confirmed, version } = req.body || {};
+    if (confirmed !== true || !Number.isSafeInteger(version) || version < 1) {
+      throw new workflow.StampingError('Confirm there is no existing IRD application or payment for this job.');
+    }
+    const job = await store.confirmNoFiling(req.pool, {
+      orgId: req.user.orgId, jobId: req.params.id, userId: req.user.id, version,
+    });
+    success(res, workflow.publicJob(job));
+  }));
   router.get('/requests/:id', read, handle(async (req, res) => {
     const ctx = await context(req.pool, req.user.orgId, req.params.id);
     const payload = workflow.buildWorkstationPayload(ctx);
