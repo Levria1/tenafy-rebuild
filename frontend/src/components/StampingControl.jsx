@@ -30,6 +30,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
   const [certificate, setCertificate] = useState(null);
   const [certForm] = Form.useForm();
   const [form] = Form.useForm();
+  const rentBasis = Form.useWatch(['rent', 'field'], form);
   useEffect(() => setJob(initialJob || null), [initialJob]);
   useEffect(() => {
     if (!open || !job?.id || !running.includes(job.status)) return undefined;
@@ -122,7 +123,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
             {field(['term','start'], 'Signed tenancy start', true, <Input type="date" />)}
             {field(['term','end'], 'Signed tenancy end (including any signed stamped-term override)', true, <Input type="date" />)}
             {field(['rent','field'], 'IRD rent basis', true, <Select options={[{ value:'monthly',label:'Monthly rent' },{ value:'total',label:'Total rent for the full signed term' }]} />)}
-            {field(['rent','amount'], 'Rent amount for that basis', true, <Input type="number" min="0.01" step="0.01" />)}
+            {field(['rent','amount'], rentBasis === 'total' ? 'Total rent for the full signed term' : 'Rent amount for that basis', true, <Input type="number" min="0.01" step="0.01" />)}
             {['flat','floor','block','building','estate'].map(k => field(['address',k], k[0].toUpperCase()+k.slice(1),false))}
             {field(['address','street'], 'Street')}{field(['address','district'], 'District')}
             {field(['address','area_code'], 'IRD property area',true,<Select options={[{value:'H',label:'Hong Kong'},{value:'K',label:'Kowloon'},{value:'N',label:'New Territories'}]} />)}
@@ -149,7 +150,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
             <Button type="primary" loading={loading} disabled={!confirmed} onClick={launch}>Prepare on Windows PC</Button>
             {launchUri && <a href={launchUri}>Open Windows helper</a>}
           </Space>
-          <p><Text type="secondary">The Windows helper prepares monthly-rent agreements over one year and stops at Sign &amp; Submit. A launch link lasts five minutes and can be used once.</Text></p>
+          <p><Text type="secondary">Use total rent for terms up to one year and fixed monthly rent for longer terms. The helper stops at Sign &amp; Submit. A launch link lasts five minutes and can be used once.</Text></p>
         </>}
         {job && <Space wrap style={{marginTop:12}}>
           <Button onClick={async () => {

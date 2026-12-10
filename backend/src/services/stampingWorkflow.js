@@ -102,6 +102,10 @@ function buildWorkstationPayload(ctx) {
     }
   });
   if (adjustedRent(p)) p.rent = { ...p.rent, field: 'total', amount: null };
+  if (p.term.exceeds_one_year === false) {
+    p.rent.field = 'total';
+    if (p.rent.amount == null) warning('total_rent_required', 'Enter the total rent payable for the full term from the signed agreement.');
+  }
   return p;
 }
 
@@ -110,8 +114,10 @@ function validateWorkstationPayload(p) {
   if (!['H','K','N'].includes(p.address?.area_code)) errors.push('Property area (Hong Kong, Kowloon or New Territories)');
   if (p.duplicates !== 0) errors.push('The Windows helper supports originals only (0 duplicates)');
   if (p.applicant_capacity !== 'landlord') errors.push('The Windows helper supports Landlord as applicant');
-  if (p.rent?.field !== 'monthly' || p.term?.exceeds_one_year !== true || adjustedRent(p)) {
-    errors.push('The Windows helper supports terms over one year with unadjusted monthly rent');
+  if (p.term?.exceeds_one_year === true && (p.rent?.field !== 'monthly' || adjustedRent(p))) {
+    errors.push('For terms over one year, the Windows helper supports unadjusted monthly rent');
+  } else if (p.term?.exceeds_one_year === false && p.rent?.field !== 'total') {
+    errors.push('Enter total rent for the full signed term');
   }
   for (const tenant of p.tenants || []) {
     if (tenant.id_type === 'passport' && !scalar(tenant.correspondence_address)) errors.push('Passport tenant correspondence address');

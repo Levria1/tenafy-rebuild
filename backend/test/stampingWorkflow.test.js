@@ -31,7 +31,9 @@ test('the workstation uses the signed terms and reviewed area, registry address 
     tenants:draft.tenants.map(({english_name,id_type,id_no})=>({english_name,id_type,id_no,correspondence_address:'75 Test Street'})),
   });
   assert.deepEqual(w.validatePayload(reviewed),[]);
-  assert.match(w.validateWorkstationPayload(reviewed).join(' '), /over one year/);
+  assert.deepEqual(w.validateWorkstationPayload(reviewed), []);
+  const longAdjusted = w.reviewedPayload(reviewed, { term: { end: '2028-11-30' } });
+  assert.match(w.validateWorkstationPayload(longAdjusted).join(' '), /over one year/);
   assert.ok(w.validateWorkstationPayload({...reviewed,duplicates:1,applicant_capacity:'agent'}).length >= 2);
 });
 
@@ -85,9 +87,29 @@ test('review edits preserve document identity, remove stale estimates and do not
   assert.equal(reviewed.request_id,'500');assert.equal(reviewed.term.end,'2026-12-14');
   assert.equal(reviewed.payment_method,'online');assert.equal(reviewed.duty_estimate,null);
   assert.deepEqual(reviewed.rent,{field:'total',amount:'8000'});assert.deepEqual(w.validatePayload(reviewed),[]);
+  assert.deepEqual(w.validateWorkstationPayload(reviewed),[]);
   for(const field of ['request_id','lease_id','signed_pdf_url','password','tin'])assert.throws(()=>w.reviewedPayload(base,{[field]:'forged'}));
   assert.throws(()=>w.reviewedPayload(base,{landlord:{source:'forged'}}));
   assert.throws(()=>w.reviewedPayload(base,{tenants:[{english_name:'A',id_no:'X1234',id_type:'passport',role:'forged'}]}));
+});
+
+test('short monthly leases use the full signed total and require review for partial months',()=>{
+  const ctx = context('501');
+  ctx.request.term_end = '2027-03-01';
+  ctx.request.term_start = '2027-01-30';
+  const draft = w.buildWorkstationPayload(ctx);
+  assert.equal(draft.rent.field, 'total');
+  assert.equal(draft.rent.amount, null);
+  assert.ok(draft.warnings.some(warning => warning.code === 'total_rent_required'));
+
+  const base = payload();
+  for (const end of ['2027-01-01', '2027-11-30']) {
+    const reviewed = w.reviewedPayload(base, { term: { end }, rent: { field: 'total', amount: '14999.50' } });
+    assert.deepEqual(w.validateWorkstationPayload(reviewed), []);
+    assert.match(buildStampingXml(reviewed), /<RENT_TYPE>T<\/RENT_TYPE><RENT_AMT>14999\.50<\/RENT_AMT>/);
+    reviewed.rent.field = 'monthly';
+    assert.ok(w.validateWorkstationPayload(reviewed).includes('Use total rent for a term not exceeding one year'));
+  }
 });
 
 test('missing scans, illegal dates, IDs, parties and rent are preflight problems rather than guessed filings',()=>{
