@@ -193,6 +193,9 @@ function validatePayload(p) {
 function publicJob(row) {
   if (!row) return null;
   const keys = ['id', 'org_id', 'request_id', 'signed_file_id', 'status', 'version', 'payload_hash', 'instrument_reference', 'amount_due', 'certificate_number', 'amount_paid', 'certificate_file_id', 'error_code', 'created_at', 'updated_at'];
-  return Object.fromEntries(keys.map(k => [k, row[k] ?? null]));
+  return {
+    ...Object.fromEntries(keys.map(k => [k, row[k] ?? null])),
+    remote_queued: row.status === 'ready' && row.ticket_hash == null && Number(row.ticket_valid) === 1,
+  };
 }
 module.exports = { newId, hash, isIrdReference, StampingError, signCapability, readCapability, transition, buildWorkstationPayload, reviewedPayload, validatePayload, validateWorkstationPayload, publicJob };

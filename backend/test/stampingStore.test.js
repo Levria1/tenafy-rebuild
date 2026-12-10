@@ -11,6 +11,7 @@ const express=require('express');
 const mysql=require('mysql2/promise');
 const {PDFDocument}=require('pdf-lib');
 const {createStampingRouter}=require('../src/routes/stamping');
+const {hash}=require('../src/services/stampingWorkflow');
 const {payload,certificatePdf,context}=require('../test-support/stamping');
 const secret='synthetic-stamping-integration-secret-32-characters';
 const socket=process.env.STAMP_TEST_SOCKET;
@@ -39,8 +40,10 @@ test('synthetic organisation: migration twice, signed-document launch, review-on
     if(req.headers['x-staff-role']==='reader'&&perms.includes('LANDLORD/LEASING_EDIT'))return res.status(403).json({code:403});
     next();
   };
+  const workstationToken='a'.repeat(64);
   app.use('/api/stamping',createStampingRouter({auth,permission,getPool:async()=>pool,secret,uploadsDir:dir,
-    loadContext:async(p,org,id)=>{if(org!=='1'||!['500','501','502','503','504'].includes(id))return null;const c=context(id);if(changed)c.lease.price=20000;return c;}}));
+    workstationOrg:'1',workstationDigest:hash(workstationToken),
+    loadContext:async(p,org,id)=>{if(org!=='1'||!['500','501','502','503','504','505','506'].includes(id))return null;const c=context(id);if(changed)c.lease.price=20000;return c;}}));
   const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.on('listening',r));
   t.after(()=>new Promise(r=>server.close(r)));
   const base=`http://127.0.0.1:${server.address().port}/api/stamping`;
@@ -49,11 +52,11 @@ test('synthetic organisation: migration twice, signed-document launch, review-on
     const res=await fetch(base+url,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
     return {status:res.status,body:await res.json()};
   };
-  const launch=async (id,edits={})=>{
+  const launch=async (id,edits={},remote=false)=>{
     const p=payload();delete p.request_id;delete p.lease_id;delete p.lease_no;delete p.signed_pdf_url;
     p.term.end='2028-11-30';p.rent={field:'monthly',amount:19000};
     Object.assign(p,edits);
-    return call('POST',`/requests/${id}/launch`,{confirmed_signed_details:true,payload:p});
+    return call('POST',`/requests/${id}/launch`,{confirmed_signed_details:true,payload:p,remote});
   };
   const claim=async ticket=>call('POST','/companion/claim',{ticket},{'Content-Type':'application/json'});
   const token=res=>new URL(res.body.data.launch_uri).searchParams.get('ticket');
@@ -62,7 +65,7 @@ test('synthetic organisation: migration twice, signed-document launch, review-on
   assert.equal((await call('POST','/requests/500/launch',{},{...staff,'x-staff-role':'reader'})).status,403);
   assert.equal((await call('GET','/requests/500',undefined,{...staff,'x-staff-org':'2'})).status,404);
   assert.equal((await call('POST','/requests/500/launch',{payload:{}})).status,400);
-  assert.equal((await launch('500',{term:payload().term,rent:payload().rent})).status,400);
+  assert.equal((await launch('500',{term:payload().term,rent:{field:'monthly',amount:19000}})).status,400);
   const launches=await Promise.all([launch('500'),launch('500')]);assert.ok(launches.every(r=>r.status===200));
   const jobId=launches[0].body.data.job.id;assert.equal(jobId,launches[1].body.data.job.id);
   assert.equal(String(launches[0].body.data.job.signed_file_id),'900');
@@ -113,6 +116,35 @@ test('synthetic organisation: migration twice, signed-document launch, review-on
   const resetSession=resetClaim.body.data.session_token;
   const stopped=await call('POST',`/jobs/${reset.body.data.job.id}/uncertain`,{});assert.equal(stopped.status,200);
   assert.equal((await event(resetSession,'review_ready',{amount_due:'570'})).status,401);
+  const workstationHeaders={Authorization:`Bearer ${workstationToken}`,'Content-Type':'application/json'};
+  const poll=()=>call('POST','/companion/workstation/poll',{},workstationHeaders);
+  const sendRemote=id=>launch(id,{},true);
+  const remoteClaim=job=>call('POST','/companion/workstation/claim',job,workstationHeaders);
+  assert.equal((await sendRemote('505')).status,409);
+  assert.equal((await call('POST','/companion/workstation/poll',{},staff)).status,401);
+  assert.equal((await poll()).body.data,null, 'local launches do not appear in the remote queue');
+  assert.deepEqual((await call('GET','/workstation')).body.data,{configured:true,available:true});
+  assert.deepEqual((await call('GET','/workstation',undefined,{'x-staff-org':'2'})).body.data,{configured:false,available:false});
+  const remote=await sendRemote('505');assert.equal(remote.status,200);
+  assert.equal(remote.body.data.launch_uri,null);
+  assert.equal(remote.body.data.job.remote_queued,true);
+  assert.equal((await launch('505')).status,409);
+  assert.equal((await sendRemote('505')).status,409);
+  const remoteJob=(await poll()).body.data;
+  assert.equal(remoteJob.id,remote.body.data.job.id);
+  assert.equal((await remoteClaim({...remoteJob,version:remoteJob.version+1})).status,409);
+  changed=true;assert.equal((await remoteClaim(remoteJob)).status,409);changed=false;
+  const remoteClaims=await Promise.all([remoteClaim(remoteJob),remoteClaim(remoteJob)]);
+  assert.deepEqual(remoteClaims.map(result=>result.status).sort(),[200,409]);
+  const remoteSession=remoteClaims.find(result=>result.status===200).body.data.session_token;
+  assert.equal((await event(remoteSession,'review_ready',{amount_due:'570'})).status,200);
+  assert.equal((await event(remoteSession,'submission_pending')).status,409);
+  await poll();
+  const expires=await sendRemote('506');assert.equal(expires.status,200);
+  const expiredJob=(await poll()).body.data;
+  await pool.execute('UPDATE stamping_job SET ticket_expires_at=UTC_TIMESTAMP() WHERE id=?',[expiredJob.id]);
+  assert.equal((await poll()).body.data,null);
+  assert.equal((await remoteClaim(expiredJob)).status,409);
   const [[events]]=await pool.query('SELECT COUNT(*) AS n FROM stamping_event WHERE org_id=1');assert.ok(Number(events.n)>10);
 
   if(process.env.STAMP_HELPER_PYTHON || process.env.STAMP_HELPER_DIR) {
@@ -138,6 +170,6 @@ test('synthetic organisation: migration twice, signed-document launch, review-on
     assert.equal(review.instrument_reference,null);
     const [audit]=await pool.execute('SELECT status FROM stamping_event WHERE org_id=? AND job_id=?',['1',review.id]);
     assert.deepEqual(audit.map(row=>row.status).sort(),['preparing','preparing','ready','review_ready','verification_required']);
-    t.diagnostic('Actual companion HTTP client and fixture Chromium stopped at Sign & Submit. Tenafy persisted review_ready.');
+    t.diagnostic('Actual companion HTTP client picked up the remote job. Fixture Chromium stopped at Sign & Submit and Tenafy persisted review_ready.');
   }
 });

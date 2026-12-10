@@ -29,14 +29,24 @@ async function update(conn, job, values) {
   return get(conn, job.org_id, job.id);
 }
 async function existing(pool, orgId, requestId) {
-  const [[row]] = await pool.execute('SELECT * FROM stamping_job WHERE org_id = ? AND request_id = ?', [orgId, requestId]);
+  const [[row]] = await pool.execute(`SELECT *, (ticket_expires_at > UTC_TIMESTAMP()) AS ticket_valid
+    FROM stamping_job WHERE org_id = ? AND request_id = ?`, [orgId, requestId]);
   return decode(row);
 }
 async function list(pool, orgId) {
-  const [rows] = await pool.execute('SELECT * FROM stamping_job WHERE org_id = ? ORDER BY updated_at DESC LIMIT 2000', [orgId]);
+  const [rows] = await pool.execute(`SELECT *, (ticket_expires_at > UTC_TIMESTAMP()) AS ticket_valid
+    FROM stamping_job WHERE org_id = ? ORDER BY updated_at DESC LIMIT 2000`, [orgId]);
   return rows.map(decode);
 }
-async function prepare(pool, { orgId, requestId, signedFileId, userId, sourceHash, payload, makeTicket }) {
+// A ready job with an expiry and no ticket hash is reserved for the paired workstation.
+// Local launches always have a ticket hash. Both routes use the same row lock and expiry.
+async function nextRemote(pool, orgId) {
+  const [[row]] = await pool.execute(`SELECT id, version FROM stamping_job
+    WHERE org_id = ? AND status = 'ready' AND ticket_hash IS NULL AND ticket_expires_at > UTC_TIMESTAMP()
+    ORDER BY updated_at, id LIMIT 1`, [orgId]);
+  return row || null;
+}
+async function prepare(pool, { orgId, requestId, signedFileId, userId, sourceHash, payload, makeTicket, remote = false }) {
   return transaction(pool, async conn => {
     await conn.execute(`INSERT INTO stamping_job
       (id, org_id, request_id, signed_file_id, source_hash, payload_hash, payload_json, created_by)
@@ -46,18 +56,23 @@ async function prepare(pool, { orgId, requestId, signedFileId, userId, sourceHas
     if (!found) throw new StampingError('This signed PDF is already linked to another stamping request.', 409);
     const job = await get(conn, orgId, found.id, true);
     if (!['ready', 'failed'].includes(job.status)) throw new StampingError('This contract already has a stamping attempt. Check its application/reference before starting another.', 409);
-    const ticket = makeTicket(String(job.id));
+    if (job.status === 'ready' && job.ticket_hash == null && Number(job.ticket_valid) === 1) {
+      throw new StampingError('This contract is already queued on TaneStaff.', 409);
+    }
+    const ticket = remote ? null : makeTicket(String(job.id));
     const result = await update(conn, job, { status: 'ready', signed_file_id: signedFileId, source_hash: sourceHash, payload_hash: hash(payload),
-      payload_json: JSON.stringify(payload), ticket_hash: hash(ticket),
+      payload_json: JSON.stringify(payload), ticket_hash: remote ? null : hash(ticket),
       ticket_expires_at: new Date(Date.now() + 5 * 60000).toISOString().slice(0, 19).replace('T', ' '), session_hash: null, error_code: null });
     await event(conn, orgId, job.id, 'ready', { type: 'staff', id: userId });
     return { job: result, ticket };
   });
 }
-async function claim(pool, { orgId, jobId, ticket, sourceHash, makeSession }) {
+async function claim(pool, { orgId, jobId, ticket, remoteVersion, sourceHash, makeSession }) {
   return transaction(pool, async conn => {
     const job = await get(conn, orgId, jobId, true);
-    if (job.status !== 'ready' || job.ticket_hash !== hash(ticket) || Number(job.ticket_valid) !== 1) {
+    const matches = remoteVersion === undefined ? job.ticket_hash === hash(ticket)
+      : job.ticket_hash == null && Number(job.version) === remoteVersion;
+    if (job.status !== 'ready' || !matches || Number(job.ticket_valid) !== 1) {
       throw new StampingError('This launch has expired or was already used. Check the job in Tenafy.', 409);
     }
     if (job.source_hash !== sourceHash) throw new StampingError('Contract details changed. Review and prepare this job again.', 409);
@@ -118,4 +133,4 @@ async function markUncertain(pool, orgId, jobId, userId) {
     return result;
   });
 }
-module.exports = { get, existing, list, prepare, claim, authorizeSession, advance, certificate, markUncertain };
+module.exports = { get, existing, list, nextRemote, prepare, claim, authorizeSession, advance, certificate, markUncertain };

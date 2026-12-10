@@ -7,7 +7,8 @@ import { stamping } from '../lib/api';
 const { Text } = Typography;
 const labels = { ready: 'Ready', preparing: 'Preparing', review_ready: 'Review in eTAX', verification_required: 'Verification needed', submission_pending: 'Submitting — verify before retry', payment_pending: 'Awaiting payment', uncertain: 'Verify in IRD', failed: 'Preparation stopped', stamped: 'Stamped' };
 const running = ['preparing', 'review_ready', 'verification_required', 'submission_pending', 'payment_pending'];
-const mutable = job => !job || ['ready', 'failed'].includes(job.status);
+const mutable = job => !job || (!job.remote_queued && ['ready', 'failed'].includes(job.status));
+const jobLabel = job => job.remote_queued ? 'Queued on TaneStaff' : (labels[job.status] || job.status);
 const field = (name, label, required = true, component = <Input />) => (
   <Col xs={24} sm={12} key={JSON.stringify(name)}><Form.Item name={name} label={label} rules={required ? [{ required: true, message: 'Required' }] : []}>{component}</Form.Item></Col>
 );
@@ -27,13 +28,14 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
   const [error, setError] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const [launchUri, setLaunchUri] = useState('');
+  const [workstation, setWorkstation] = useState(null);
   const [certificate, setCertificate] = useState(null);
   const [certForm] = Form.useForm();
   const [form] = Form.useForm();
   const rentBasis = Form.useWatch(['rent', 'field'], form);
   useEffect(() => setJob(initialJob || null), [initialJob]);
   useEffect(() => {
-    if (!open || !job?.id || !running.includes(job.status)) return undefined;
+    if (!open || !job?.id || (!job.remote_queued && !running.includes(job.status))) return undefined;
     let stopped = false, timer;
     const poll = async () => {
       try {
@@ -44,20 +46,36 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
     };
     timer = setTimeout(poll, 4000);
     return () => { stopped = true; clearTimeout(timer); };
-  }, [open, job?.id, job?.status, onChange]);
+  }, [open, job?.id, job?.status, job?.remote_queued, onChange]);
+  useEffect(() => {
+    if (!open || !workstation?.configured) return undefined;
+    let stopped = false, timer;
+    const poll = async () => {
+      try {
+        const { data } = await stamping.workstation();
+        if (!stopped) setWorkstation(data.data);
+      } catch {
+        if (!stopped) setWorkstation(previous => ({ ...previous, available: false }));
+      }
+      if (!stopped) timer = setTimeout(poll, 6000);
+    };
+    timer = setTimeout(poll, 6000);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [open, workstation?.configured]);
 
   const show = async () => {
-    setOpen(true); setLoading(true); setError(''); setConfirmed(false); setLaunchUri('');
+    setOpen(true); setLoading(true); setError(''); setConfirmed(false); setLaunchUri(''); setWorkstation(null);
     try {
       const { data } = await stamping.context(requestId);
       setContext(data.data); setJob(data.data.job);
+      setWorkstation(data.data.workstation);
       const p = data.data.source_changed ? data.data.payload : (data.data.reviewed_payload || data.data.payload);
       form.resetFields(); form.setFieldsValue(p);
       certForm.setFieldsValue({ instrument_reference: data.data.job?.instrument_reference, amount_paid: data.data.job?.amount_due });
     } catch (e) { setError(e.response?.data?.message || 'Unable to load this signed contract.'); }
     finally { setLoading(false); }
   };
-  const launch = async () => {
+  const launch = async (remote) => {
     try {
       const values = await form.validateFields();
       const pick = (v, keys) => Object.fromEntries(keys.map(k => [k, v?.[k]]));
@@ -70,9 +88,10 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
       };
       if (!confirmed) { message.warning('Review the details against the signed agreement first.'); return; }
       setLoading(true);
-      const res = await stamping.launch(requestId, { payload, confirmed_signed_details: true });
-      setJob(res.data.data.job); onChange?.(res.data.data.job); setLaunchUri(res.data.data.launch_uri);
-      window.location.href = res.data.data.launch_uri;
+      const res = await stamping.launch(requestId, { payload, confirmed_signed_details: true, remote });
+      setJob(res.data.data.job); onChange?.(res.data.data.job); setLaunchUri(res.data.data.launch_uri || '');
+      if (remote) message.success('Queued for TaneStaff.');
+      else window.location.href = res.data.data.launch_uri;
     } catch (e) {
       if (!e.errorFields) message.error(e.response?.data?.message || 'Unable to prepare stamping. Check the job before retrying.');
     } finally { setLoading(false); }
@@ -100,7 +119,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
   const locked = !mutable(job);
   return <>
     <Space size={4} wrap>
-      {job && <Tag color={job.status === 'stamped' ? 'green' : ['uncertain', 'submission_pending'].includes(job.status) ? 'orange' : 'blue'}>{labels[job.status] || job.status}</Tag>}
+      {job && <Tag color={job.status === 'stamped' ? 'green' : ['uncertain', 'submission_pending'].includes(job.status) ? 'orange' : 'blue'}>{jobLabel(job)}</Tag>}
       <Button size="small" onClick={show}>{job ? 'Stamping details' : 'Prepare stamping'}</Button>
     </Space>
     <Modal open={open} title="Stamp this signed contract" width={920} onCancel={() => setOpen(false)} footer={null} destroyOnClose={false}>
@@ -108,14 +127,14 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
       {context && <>
         <Space wrap style={{ marginBottom: 16 }}>
           <Button onClick={() => openPdf(() => stamping.document(requestId)).catch(() => message.error('Unable to open signed PDF.'))}>Review signed PDF</Button>
-          {job && <Tag color={job.status === 'stamped' ? 'green' : 'blue'}>{labels[job.status]}</Tag>}
+          {job && <Tag color={job.status === 'stamped' ? 'green' : 'blue'}>{jobLabel(job)}</Tag>}
           {job?.instrument_reference && <Text>IRD reference: {job.instrument_reference}</Text>}
           {job?.amount_due != null && <Text>IRD amount: HK${Number(job.amount_due).toFixed(2)}</Text>}
           {job?.certificate_file_id && <Button onClick={() => openPdf(() => stamping.certificate(job.id)).catch(() => message.error('Unable to open certificate.'))}>View stamp certificate</Button>}
         </Space>
         {context.source_changed && <Alert type="warning" message="Contract data changed. Review the latest signed document before preparing again." style={{ marginBottom: 12 }} />}
         {!!context.payload?.warnings?.length && <Alert type="warning" showIcon message="Check the source details" description={<ul>{context.payload.warnings.map(w => <li key={w.code}>{w.message}</li>)}</ul>} style={{ marginBottom: 12 }} />}
-        {locked && <Alert type="info" showIcon message="This contract already has an attempt" description="Continue in the Windows helper/IRD. Tenafy will not start another filing while this application may be submitted or paid." style={{ marginBottom: 12 }} />}
+        {locked && <Alert type="info" showIcon message={job.remote_queued ? 'Waiting for TaneStaff to pick up this job' : 'This contract already has an attempt'} description={job.remote_queued ? 'The request expires after five minutes if it is not picked up.' : 'Continue in the Windows helper/IRD. Tenafy will not start another filing while this application may be submitted or paid.'} style={{ marginBottom: 12 }} />}
         <Form form={form} layout="vertical" disabled={locked}>
           <Row gutter={16}>
             {field('signed_on', 'Execution date on signed agreement', true, <Input type="date" />)}
@@ -147,10 +166,12 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
         {!locked && <>
           <Checkbox checked={confirmed} onChange={e => setConfirmed(e.target.checked)}>I checked these details, including execution date, tenancy term, parties and rent, against this signed document.</Checkbox>
           <Space wrap style={{marginTop:16}}>
-            <Button type="primary" loading={loading} disabled={!confirmed} onClick={launch}>Prepare on Windows PC</Button>
+            {workstation?.configured && <Button type="primary" loading={loading} disabled={!confirmed || !workstation.available} onClick={() => launch(true)}>Prepare on TaneStaff</Button>}
+            <Button type={workstation?.configured ? 'default' : 'primary'} loading={loading} disabled={!confirmed} onClick={() => launch(false)}>Prepare on this Windows PC</Button>
             {launchUri && <a href={launchUri}>Open Windows helper</a>}
           </Space>
-          <p><Text type="secondary">Use total rent for terms up to one year and fixed monthly rent for longer terms. The helper stops at Sign &amp; Submit. A launch link lasts five minutes and can be used once.</Text></p>
+          {workstation?.configured && <p><Text type="secondary">TaneStaff {workstation.available ? 'is available.' : 'is offline or busy.'}</Text></p>}
+          <p><Text type="secondary">Use total rent for terms up to one year and fixed monthly rent for longer terms. The helper stops at Sign &amp; Submit. Launches expire after five minutes if unused.</Text></p>
         </>}
         {job && <Space wrap style={{marginTop:12}}>
           <Button onClick={async () => {

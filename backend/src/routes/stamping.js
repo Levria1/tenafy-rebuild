@@ -16,11 +16,20 @@ const { buildStampingXml } = require('../services/stampingXml');
 const sourceHash = ctx => workflow.hash({ payload: workflow.buildWorkstationPayload(ctx), signed_file_id: String(ctx.request.signed_file_id || '') });
 function createStampingRouter({ auth = authenticate, permission = requirePermission, getPool = getOrgPool,
   loadContext = loadSignedRequestContext, store = sqlStore, secret = config.jwtSecret,
+  workstationOrg = process.env.TENAFY_STAMP_WORKSTATION_ORG_ID,
+  workstationDigest = process.env.TENAFY_STAMP_WORKSTATION_TOKEN_SHA256,
   uploadsDir = path.join(__dirname, '../../uploads'), checkCertificate = validateCertificate } = {}) {
   const router = express.Router();
   router.use((req, res, next) => { res.setHeader('Cache-Control', 'no-store'); res.setHeader('Referrer-Policy', 'no-referrer'); next(); });
   const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024, files: 1, fields: 4 } });
   const limited = rateLimit({ windowMs: 60000, max: 60, standardHeaders: true, legacyHeaders: false });
+  const pollLimited = rateLimit({ windowMs: 60000, max: 30, standardHeaders: true, legacyHeaders: false });
+  const workstationConfigured = /^\d{1,20}$/.test(workstationOrg || '') && /^[a-f0-9]{64}$/.test(workstationDigest || '');
+  let lastPoll = 0;
+  const workstation = orgId => ({
+    configured: workstationConfigured && String(orgId) === workstationOrg,
+    available: workstationConfigured && String(orgId) === workstationOrg && Date.now() - lastPoll < 35000,
+  });
   const handle = fn => async (req, res) => {
     try { await fn(req, res); }
     catch (e) {
@@ -47,13 +56,41 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
     };
   }
   const helper = capability('session', req => String(req.headers.authorization || '').replace(/^Bearer /, ''));
+  function workstationAuth(req, res, next) {
+    const match = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization || '');
+    if (!workstationConfigured || !match || !crypto.timingSafeEqual(
+      Buffer.from(workflow.hash(match[1]), 'hex'), Buffer.from(workstationDigest, 'hex')
+    )) return res.status(401).json({ code: 401, message: 'Invalid workstation credential.' });
+    next();
+  }
+  const claimResponse = (res, result) => success(res, {
+    job: workflow.publicJob(result.job), payload: result.job.payload_json, session_token: result.session,
+  });
+  router.post('/companion/workstation/poll', pollLimited, workstationAuth, handle(async (req, res) => {
+    const nextJob = await store.nextRemote(await getPool(workstationOrg), workstationOrg);
+    lastPoll = Date.now();
+    success(res, nextJob ? { id: String(nextJob.id), version: Number(nextJob.version), org_id: workstationOrg } : null);
+  }));
+  router.post('/companion/workstation/claim', pollLimited, workstationAuth, handle(async (req, res) => {
+    const { id, version } = req.body || {};
+    if (typeof id !== 'string' || !/^\d{1,20}$/.test(id) || !Number.isSafeInteger(version) || version < 1) {
+      throw new workflow.StampingError('Invalid workstation job.');
+    }
+    const pool = await getPool(workstationOrg);
+    const job = await store.get(pool, workstationOrg, id);
+    const ctx = await context(pool, workstationOrg, job.request_id);
+    const result = await store.claim(pool, { orgId: workstationOrg, jobId: id, remoteVersion: version, sourceHash: sourceHash(ctx),
+      makeSession: () => workflow.signCapability(secret, { orgId: workstationOrg, jobId: id, purpose: 'session' }, '4h') });
+    lastPoll = 0;
+    claimResponse(res, result);
+  }));
   router.post('/companion/claim', limited, capability('launch', req => req.body.ticket), handle(async (req, res) => {
     const { orgId, jobId, token } = req.stamp;
     const job = await store.get(req.pool, orgId, jobId);
     const ctx = await context(req.pool, orgId, job.request_id);
     const result = await store.claim(req.pool, { orgId, jobId, ticket: token, sourceHash: sourceHash(ctx),
       makeSession: () => workflow.signCapability(secret, { orgId, jobId, purpose: 'session' }, '4h') });
-    success(res, { job: workflow.publicJob(result.job), payload: result.job.payload_json, session_token: result.session });
+    claimResponse(res, result);
   }));
   router.post('/companion/events', limited, helper, handle(async (req, res) => {
     const { orgId, jobId, token } = req.stamp;
@@ -112,24 +149,28 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
   const read = permission('LANDLORD/LEASING_LIST', 'LANDLORD/LEASING_DETAIL');
   const edit = permission('LANDLORD/LEASING_EDIT');
   router.get('/jobs', read, handle(async (req, res) => success(res, (await store.list(req.pool, req.user.orgId)).map(workflow.publicJob))));
+  router.get('/workstation', read, handle(async (req, res) => success(res, workstation(req.user.orgId))));
   router.get('/jobs/:id', read, handle(async (req, res) => success(res, workflow.publicJob(await store.get(req.pool, req.user.orgId, req.params.id)))));
   router.post('/jobs/:id/uncertain', edit, handle(async (req, res) => success(res, workflow.publicJob(await store.markUncertain(req.pool, req.user.orgId, req.params.id, req.user.id)))));
   router.get('/requests/:id', read, handle(async (req, res) => {
     const ctx = await context(req.pool, req.user.orgId, req.params.id);
     const payload = workflow.buildWorkstationPayload(ctx);
     const job = await store.existing(req.pool, req.user.orgId, req.params.id);
-    success(res, { payload, job: workflow.publicJob(job), reviewed_payload: job?.payload_json || null, source_changed: !!job && job.source_hash !== sourceHash(ctx) });
+    success(res, { payload, job: workflow.publicJob(job), reviewed_payload: job?.payload_json || null,
+      source_changed: !!job && job.source_hash !== sourceHash(ctx), workstation: workstation(req.user.orgId) });
   }));
   router.post('/requests/:id/launch', edit, handle(async (req, res) => {
     if (req.body.confirmed_signed_details !== true) throw new workflow.StampingError('Confirm these details against the signed agreement.');
+    const remote = req.body.remote === true;
+    if (remote && !workstation(req.user.orgId).available) throw new workflow.StampingError('TaneStaff is offline or busy. Wait for the workstation to become available.', 409);
     const ctx = await context(req.pool, req.user.orgId, req.params.id);
     const payload = workflow.reviewedPayload(workflow.buildWorkstationPayload(ctx), req.body.payload);
     const errors = workflow.validateWorkstationPayload(payload);
     if (errors.length) throw new workflow.StampingError(`Complete or correct: ${errors.join('; ')}`);
-    const result = await store.prepare(req.pool, { orgId: req.user.orgId, requestId: req.params.id, signedFileId: ctx.request.signed_file_id, userId: req.user.id,
+    const result = await store.prepare(req.pool, { orgId: req.user.orgId, requestId: req.params.id, signedFileId: ctx.request.signed_file_id, userId: req.user.id, remote,
       sourceHash: sourceHash(ctx), payload,
       makeTicket: jobId => workflow.signCapability(secret, { orgId: req.user.orgId, jobId, purpose: 'launch' }, '5m') });
-    success(res, { job: workflow.publicJob(result.job), launch_uri: `tenafy-stamp://run?ticket=${encodeURIComponent(result.ticket)}` });
+    success(res, { job: workflow.publicJob(result.job), launch_uri: remote ? null : `tenafy-stamp://run?ticket=${encodeURIComponent(result.ticket)}` });
   }));
   router.post('/jobs/:id/certificate', edit, receivePdf, handle(acceptCertificate));
   router.get('/jobs/:id/xml', read, handle(async (req, res) => {

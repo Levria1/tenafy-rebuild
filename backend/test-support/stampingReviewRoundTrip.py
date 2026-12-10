@@ -14,7 +14,6 @@ def main():
     from playwright.sync_api import sync_playwright
     from tenafy_stamp.api import Api
     from tenafy_stamp.browser import DETAILS, REVIEW, run_job
-    from tenafy_stamp.security import launch_ticket
     from test_browser_review import COUNTS, MAPPER, PARTIES, PAYLOAD, URL, counts, details, parties, review
 
     def staff(route, body=None):
@@ -31,9 +30,14 @@ def main():
     edits = copy.deepcopy(PAYLOAD)
     edits.pop('request_id')
     edits['term'].pop('exceeds_one_year')
-    launch = staff('/requests/504/launch', {'confirmed_signed_details': True, 'payload': edits})
+    api = Api(origin, testing=True)
+    workstation = 'a' * 64  # Synthetic credential for the loopback integration fixture.
+    assert api.poll(workstation) is None
+    launch = staff('/requests/504/launch', {'confirmed_signed_details': True, 'payload': edits, 'remote': True})
     assert str(launch['job']['signed_file_id']) == '904'
-    assert launch['job']['status'] == 'ready'
+    assert launch['job']['remote_queued'] and launch['launch_uri'] is None
+    queued = api.poll(workstation)
+    assert queued['id'] == str(launch['job']['id']) and queued['org_id'] == '1'
 
     pages = {
         '/': '<a target="_blank" href="' + DETAILS + '">Enter tenancy details</a>',
@@ -54,8 +58,9 @@ def main():
             context = browser.new_context()
             context.route('**/*', serve_fixture)
             page = run_job(
-                context, Api(origin, testing=True), launch_ticket(launch['launch_uri']),
+                context, api, queued,
                 '1', profile, testing=True, on_open=lambda entry: entry.get_by_role('link').click(),
+                workstation=workstation,
             )
             assert page.url == URL + REVIEW and not page.is_closed()
             assert not page.evaluate('Boolean(window.submitted)')
