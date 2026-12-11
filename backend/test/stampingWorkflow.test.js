@@ -62,6 +62,57 @@ test('the signed request reads only its own signers and does not choose a curren
   assert.ok(!calls.some(sql=>/leasing_additional_tenant|property_lease_template/.test(sql)));
 });
 
+test('legacy signers get saved IDs only from an unambiguous participant on the same lease', async () => {
+  const signer = { original_name: 'Fixture Tenant', signer_name: 'Name on signed agreement', signer_email: 'fixture@example.test' };
+  let signers = [signer];
+  let additional = [];
+  const primary = {
+    id: '501', lease_id: '400', property_id: '20', signed_file_id: '901',
+    tenant_id: '101', first_name: 'Fixture', last_name: 'Tenant', email: 'fixture@example.test',
+    id_card: 'TEST12345', id_type: 'passport', tenant_type: 0,
+  };
+  const pool = { execute: async (sql, params) => {
+    if (sql.includes('f.id AS signed_file_id')) return [[primary]];
+    if (sql.includes('FROM signature_party')) return [signers];
+    if (sql.includes('FROM leasing_additional_tenant')) {
+      assert.deepEqual(params, ['400', '10']);
+      return [additional];
+    }
+    return [[]];
+  } };
+  const load = () => loadSignedRequestContext(pool, '10', '501');
+  const matched = (await load()).tenants[0];
+  assert.equal(matched.id, '101');
+  assert.equal(matched.id_card, 'TEST12345');
+  assert.equal(matched.id_type, 'passport');
+  assert.equal(matched.signed_name, 'Name on signed agreement');
+
+  signers = [{ ...signer, signer_email: 'different@example.test' }];
+  assert.equal((await load()).tenants[0].id_card, undefined);
+  signers = [{ ...signer, tenant_id: 'missing-profile' }];
+  assert.equal((await load()).tenants[0].id_card, undefined);
+  signers = [signer, signer];
+  assert.ok((await load()).tenants.every(tenant => tenant.id_card === undefined));
+  signers = [signer];
+  additional = [{ id: '102', first_name: 'Fixture', last_name: 'Tenant', email: 'fixture@example.test' }];
+  assert.equal((await load()).tenants[0].id_card, undefined);
+});
+
+test('stamping prefills the IRD area for known Tenafy locations and leaves unknown areas for review', () => {
+  const ctx = context('501');
+  const locations = [
+    ['Sheung Wan', 'H'], ['Causeway Bay', 'H'], ['Central', 'H'], ['Wan Chai', 'H'],
+    ['Central & Western', 'H'], ['Kowloon City', 'K'], ['Mong Kok', 'K'], ['Prince Edward', 'K'],
+    ['Sha Tin', 'N'], ['Unknown area', null],
+  ];
+  for (const [district, area] of locations) {
+    ctx.property.district = district;
+    const draft = w.buildWorkstationPayload(ctx);
+    assert.equal(draft.address.area_code, area, district);
+    assert.equal(draft.warnings.some(warning => warning.code === 'area_required'), !area, district);
+  }
+});
+
 test('launch and session capabilities cannot become staff login tokens or cross purpose',()=>{
   const launch=w.signCapability(secret,{orgId:'1',jobId:'2',purpose:'launch'},'5m');
   assert.equal(w.readCapability(secret,launch,'launch').orgId,'1');

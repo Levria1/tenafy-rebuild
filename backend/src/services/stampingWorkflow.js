@@ -63,9 +63,9 @@ const scalar = value => {
   return String(value).trim();
 };
 const districts = {
-  H: ['hong kong', 'central and western', 'wan chai', 'eastern', 'southern'],
-  K: ['kowloon', 'kowloon city', 'kwun tong', 'sham shui po', 'wong tai sin', 'yau tsim mong'],
-  N: ['new territories', 'islands', 'kwai tsing', 'north', 'sai kung', 'sha tin', 'tai po', 'tsuen wan', 'tuen mun', 'yuen long'],
+  H: ['h', 'hk', 'hong kong', 'hong kong island', 'central and western', 'central', 'sheung wan', 'wan chai', 'causeway bay', 'eastern', 'southern'],
+  K: ['k', 'kl', 'kowloon', 'kowloon city', 'kwun tong', 'sham shui po', 'wong tai sin', 'yau tsim mong', 'mong kok', 'prince edward'],
+  N: ['n', 'nt', 'new territories', 'islands', 'kwai tsing', 'north', 'sai kung', 'sha tin', 'tai po', 'tsuen wan', 'tuen mun', 'yuen long'],
 };
 const adjustedRent = p => p.warnings?.some(w => ['rent_changes_during_term', 'lease_has_credits'].includes(w.code));
 
@@ -75,7 +75,7 @@ function buildWorkstationPayload(ctx) {
   p.signed_pdf_url = ctx.request.signed_file_id ? `/api/stamping/requests/${p.request_id}/document` : null;
   p.payment_method = 'online';
   p.applicant_name = p.landlord.english_name || '';
-  const district = String(p.address.district || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const district = String(p.address.district || '').trim().toLowerCase().replace(/&/g, ' and ').replace(/\s+/g, ' ');
   p.address.area_code = Object.keys(districts).find(code => districts[code].includes(district)) || null;
   if (!p.address.area_code) warning('area_required', 'Choose the property area from the signed address.');
   if (ctx.missingSignedTemplate) {

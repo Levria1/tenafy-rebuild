@@ -1,5 +1,34 @@
 const { orgTimeSql } = require('../utils/orgTime');
 
+const normalize = value => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+function resolveSignerTenants(signers, leaseTenants) {
+  const linkedIds = new Set(signers.filter(signer => signer.tenant_id != null).map(signer => String(signer.tenant_id)));
+  const candidates = signers.map(signer => {
+    if (signer.tenant_id != null || !normalize(signer.original_name)) return null;
+    const name = normalize(signer.original_name);
+    const email = normalize(signer.signer_email);
+    const matches = leaseTenants.filter(tenant => {
+      const tenantName = [tenant.first_name, tenant.middle_name, tenant.last_name].filter(Boolean).join(' ');
+      return !linkedIds.has(String(tenant.id))
+        && [tenantName, tenant.company_name].some(value => normalize(value) === name)
+        && (!email || [tenant.email, tenant.secondary_email].some(value => normalize(value) === email));
+    });
+    return matches.length === 1 ? matches[0] : null;
+  });
+  return signers.map((signer, index) => {
+    const candidate = candidates[index];
+    const match = candidate && candidates.filter(value => value && String(value.id) === String(candidate.id)).length === 1
+      ? candidate : null;
+    const profile = match || signer;
+    return {
+      id: signer.tenant_id ?? match?.id ?? null, first_name: signer.signer_name,
+      id_card: profile.id_card, id_type: profile.id_type, company_name: profile.company_name, type: profile.type,
+      signed_name: signer.signer_name,
+    };
+  });
+}
+
 /**
  * The template text the landlord's name and BR number are read from (they exist
  * nowhere else in Tenafy — each entity's number is typed into its own templates).
@@ -60,13 +89,14 @@ async function loadSignedRequestContext(pool, orgId, requestId) {
             u.id AS unit_id, u.name AS unit_name, u.account_name AS unit_account_name,
             p.id AS property_id, p.display_name AS property_name, p.street_address, p.district,
             p.landlord_name,
-            t.id AS tenant_id, t.first_name, t.last_name, t.company_name, t.id_card, t.id_type, t.type AS tenant_type
+            t.id AS tenant_id, t.first_name, t.middle_name, t.last_name, t.company_name, t.id_card, t.id_type,
+            t.email, t.secondary_email, t.type AS tenant_type
        FROM signature_request sr
        JOIN leasing l ON sr.lease_id = l.id
        JOIN unit u ON l.unit_id = u.id
        JOIN property p ON u.property_id = p.id
        LEFT JOIN file f ON f.id = sr.signed_file_id AND f.org_id = sr.org_id AND f.deleted_at IS NULL
-       LEFT JOIN tenant t ON l.tenant_id = t.id AND t.org_id = p.org_id
+       LEFT JOIN tenant t ON l.tenant_id = t.id AND t.org_id = p.org_id AND t.deleted_at IS NULL
       WHERE sr.id = ? AND sr.org_id = ? AND sr.status = 3
         AND p.org_id = ? AND l.deleted_at IS NULL
       LIMIT 1`,
@@ -76,6 +106,7 @@ async function loadSignedRequestContext(pool, orgId, requestId) {
 
   const [signers] = await pool.execute(
     `SELECT COALESCE(NULLIF(TRIM(sp.typed_name), ''), sp.signer_name) AS signer_name,
+            sp.signer_name AS original_name, sp.signer_email,
             sp.tenant_id, t.company_name, t.id_card, t.id_type, t.type
        FROM signature_party sp
        JOIN signature_request sr ON sr.id = sp.request_id AND sr.org_id = ?
@@ -97,13 +128,16 @@ async function loadSignedRequestContext(pool, orgId, requestId) {
       district: row.district, landlord_name: row.landlord_name,
     }],
     row.tenant_id ? [{
-      id: row.tenant_id, first_name: row.first_name, last_name: row.last_name,
+      id: row.tenant_id, first_name: row.first_name, middle_name: row.middle_name, last_name: row.last_name,
+      email: row.email, secondary_email: row.secondary_email,
       company_name: row.company_name, id_card: row.id_card, id_type: row.id_type, type: row.tenant_type,
     }] : [null],
   ];
 
-  const [additionalTenants] = signers.length ? [[]] : await pool.execute(
-    `SELECT t.id, t.first_name, t.last_name, t.company_name, t.id_card, t.id_type, t.type
+  const needsLeaseTenants = !signers.length || signers.some(signer => signer.tenant_id == null);
+  const [additionalTenants] = !needsLeaseTenants ? [[]] : await pool.execute(
+    `SELECT t.id, t.first_name, t.middle_name, t.last_name, t.company_name, t.id_card, t.id_type, t.type,
+            t.email, t.secondary_email
        FROM leasing_additional_tenant lat
        JOIN tenant t ON t.id = lat.tenant_id
       WHERE lat.leasing_id = ? AND t.org_id = ? AND t.deleted_at IS NULL
@@ -133,11 +167,9 @@ async function loadSignedRequestContext(pool, orgId, requestId) {
     lease,
     unit,
     property,
-    tenants: signers.length ? signers.map(signer => ({
-      id: signer.tenant_id, first_name: signer.signer_name,
-      id_card: signer.id_card, id_type: signer.id_type, company_name: signer.company_name, type: signer.type,
-      signed_name: signer.signer_name,
-    })) : [primaryTenant, ...additionalTenants].filter(Boolean),
+    tenants: signers.length
+      ? resolveSignerTenants(signers, [primaryTenant, ...additionalTenants].filter(Boolean))
+      : [primaryTenant, ...additionalTenants].filter(Boolean),
     revisions,
   };
 }

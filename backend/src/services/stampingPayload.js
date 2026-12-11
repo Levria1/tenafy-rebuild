@@ -365,7 +365,7 @@ function resolveLandlord({ signedTemplateHtml, propertyTemplateHtmls, unit, prop
 
 function tenantName(tenant) {
   return trimOrNull(tenant && tenant.company_name)
-    || trimOrNull(`${tenant && tenant.first_name ? tenant.first_name : ''} ${tenant && tenant.last_name ? tenant.last_name : ''}`);
+    || trimOrNull([tenant?.first_name, tenant?.middle_name, tenant?.last_name].filter(Boolean).join(' '));
 }
 
 function buildStampingPayload({ request, lease, unit, property, tenants, revisions, signedTemplateHtml, propertyTemplateHtmls }) {

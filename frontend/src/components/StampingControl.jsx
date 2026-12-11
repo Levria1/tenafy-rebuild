@@ -108,6 +108,24 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
     } catch (e) { if (!e.errorFields) message.error(e.response?.data?.message || 'Certificate could not be verified.'); }
     finally { setLoading(false); }
   };
+  const useUnitAddress = tenantIndex => {
+    const { flat, floor, block, building, estate, street, district, area_code: areaCode } = form.getFieldValue('address') || {};
+    const sourceAddress = context.payload.address;
+    if (!street?.trim() || !district?.trim() || (!flat && !floor && sourceAddress.unit_name && !sourceAddress.confident)) {
+      message.warning('Complete the unit’s property address before using it for correspondence.');
+      return;
+    }
+    const areas = { H: 'Hong Kong', K: 'Kowloon', N: 'New Territories' };
+    const address = [flat && `Flat ${flat}`, floor && `${floor}/F`, block && `Block ${block}`, building, estate,
+      street, district, areas[areaCode]].map(value => value?.trim()).filter(Boolean);
+    const uniqueAddress = address.filter((value, index) => address.findIndex(item => item.toLowerCase() === value.toLowerCase()) === index).join(', ');
+    if (uniqueAddress.length > 150) {
+      message.warning('The unit address is longer than 150 characters. Enter a shorter correspondence address.');
+      return;
+    }
+    form.setFieldValue(['tenants', tenantIndex, 'correspondence_address'], uniqueAddress);
+    setConfirmed(false);
+  };
   const markUncertain = () => Modal.confirm({
     title: 'Stop automatic processing and verify in IRD?',
     content: 'Close the helper first. Tenafy will revoke its job access. Check eTAX for a saved draft, submitted application or payment before deciding how to continue.',
@@ -161,7 +179,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
             : job.remote_queued ? 'The request expires after five minutes if it is not picked up.'
             : 'Check eTAX for a saved draft, submitted application or payment before preparing another attempt.'}
           style={{ marginBottom: 12 }} />}
-        <Form form={form} layout="vertical" disabled={locked}>
+        <Form form={form} layout="vertical" disabled={locked} onValuesChange={() => setConfirmed(false)}>
           <Row gutter={16}>
             {field('signed_on', 'Execution date on signed agreement', true, <Input type="date" />)}
             {field('duplicates', 'Signed duplicates (Windows helper supports 0)', true, <InputNumber disabled min={0} max={0} precision={0} />)}
@@ -184,7 +202,17 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
               {field([f.name,'english_name'], 'Legal English name')}
               {field([f.name,'id_type'], 'ID type',true,<Select options={[{value:'hkid',label:'HKID'},{value:'passport',label:'Passport'},{value:'business_registration',label:'Business Registration'}]} />)}
               {field([f.name,'id_no'], 'ID number')}
-              {field([f.name,'correspondence_address'], 'Correspondence address (required for passport holders)',false)}
+              <Col xs={24} sm={12}>
+                <Form.Item name={[f.name,'correspondence_address']} label="Correspondence address (required for passport holders)"
+                  dependencies={[[ 'tenants', f.name, 'id_type' ]]}
+                  rules={[
+                    ({ getFieldValue }) => ({ required: getFieldValue(['tenants', f.name, 'id_type']) === 'passport', whitespace: true, message: 'Enter a correspondence address.' }),
+                    { max: 150, message: 'Use up to 150 characters.' },
+                  ]}
+                  extra={!locked && <Button type="link" size="small" onClick={() => useUnitAddress(f.name)}>Use unit address</Button>}>
+                  <Input />
+                </Form.Item>
+              </Col>
             </Row>
             {!locked && fields.length>1 && <Button danger size="small" onClick={()=>remove(f.name)}>Remove party</Button>}
           </div>)}{!locked && fields.length<4 && <Button style={{marginBottom:12}} onClick={()=>add({english_name:'',id_type:undefined,id_no:''})}>Add joint tenant from signed document</Button>}</>}</Form.List>

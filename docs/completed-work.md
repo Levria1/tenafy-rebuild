@@ -18,6 +18,11 @@ Track all changes made per session. Update at the end of each session.
 
 ---
 
+## Session: Prefill stamping details from Tenafy (2026-12-11)
+
+- Legacy signers without a tenant link can reuse ID details from a unique participant on the same lease. The original signer name must match, and the email must match when the signing record has one. The signed name is kept for the stamping form.
+- The IRD area recognises Tenafy’s local property labels, including Sheung Wan and Mong Kok. Staff can copy the current unit address to a tenant’s correspondence field and review it before preparing.
+
 ## Session: Retry an unfiled stamping attempt (2026-12-10)
 
 - Staff can return a review or verification job to Ready after checking eTAX for a draft, submitted application or payment. Tenafy records who confirmed the retry, revokes the previous launch and session, and keeps the attempt history.
