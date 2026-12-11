@@ -52,7 +52,7 @@ function hasSchedule(invoicing) {
   return invoicing !== null && invoicing !== undefined && String(invoicing) !== '';
 }
 
-function rentPeriodNote({ dueOn, invoicing, dueDay, leaseStart, leaseEnd } = {}) {
+function rentPeriodNote({ dueOn, invoicing, dueDay, leaseStart, leaseEnd, checkoutExclusive = false } = {}) {
   let start;
   let end;
 
@@ -61,7 +61,10 @@ function rentPeriodNote({ dueOn, invoicing, dueDay, leaseStart, leaseEnd } = {})
     if (!start) return null;
     end = localDate(periodEndFor(start, invoicing, dueDay));
     const leaseEndDate = localDate(leaseEnd);
-    if (leaseEndDate && dateKey(leaseEndDate) < dateKey(end)) end = leaseEndDate;
+    if (leaseEndDate) {
+      if (checkoutExclusive) leaseEndDate.setDate(leaseEndDate.getDate() - 1);
+      if (dateKey(leaseEndDate) < dateKey(end)) end = leaseEndDate;
+    }
   } else {
     start = localDate(leaseStart);
     end = localDate(leaseEnd);

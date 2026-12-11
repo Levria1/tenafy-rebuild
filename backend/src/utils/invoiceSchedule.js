@@ -74,4 +74,22 @@ function periodEndFor(periodStart, schedule, dueDay) {
   return end;
 }
 
-module.exports = { advanceInvoiceDate, periodEndFor, addMonthsClamped };
+// The tenant's manual publish control offers the next scheduled period on or
+// after today, provided that period starts before checkout.
+function calcNextInvoiceDate(lastDueOn, lease, today = new Date()) {
+  const { invoicing, amount, first_invoice_date, due_date, end_date } = lease;
+  const base = lastDueOn || first_invoice_date;
+  if (!invoicing || !amount || !base) return null;
+
+  const now = new Date(today);
+  now.setHours(0, 0, 0, 0);
+  let next = advanceInvoiceDate(new Date(base), invoicing, due_date);
+  for (let attempts = 0; next < now && attempts < 500; attempts++) {
+    next = advanceInvoiceDate(next, invoicing, due_date);
+  }
+
+  if (end_date && next >= new Date(end_date)) return null;
+  return next.toISOString().slice(0, 10);
+}
+
+module.exports = { advanceInvoiceDate, periodEndFor, addMonthsClamped, calcNextInvoiceDate };

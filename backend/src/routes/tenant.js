@@ -9,6 +9,7 @@ const { v4: uuidv4 } = require('uuid');
 const visionClient = require('../services/visionClient');
 const llmClient = require('../services/llmClient');
 const { orgToday, orgTodaySql } = require('../utils/orgTime');
+const { calcNextInvoiceDate } = require('../utils/invoiceSchedule');
 const { sanitiseNamePart, nameProblem } = require('../utils/personName');
 const { parseMrz } = require('../utils/mrz');
 const { parseHkidName } = require('../utils/hkidName');
@@ -811,88 +812,6 @@ router.delete('/:id', authenticate, requirePermission('LANDLORD/TENANT_DELETE'),
     res.status(500).json({ code: 500, message: 'Failed to delete contact' });
   }
 });
-
-// Helper: calculate next invoice date from last due date + invoicing schedule
-function calcNextInvoiceDate(lastDueOn, lease) {
-  if (!lease.invoicing || !lease.amount) return null;
-
-  const inv = String(lease.invoicing).toLowerCase();
-  const base = lastDueOn ? new Date(lastDueOn)
-    : lease.first_invoice_date ? new Date(lease.first_invoice_date)
-    : null;
-  if (!base) return null;
-
-  let next = new Date(base);
-
-  // Map numeric or string schedule to month/day increments
-  if (inv === '1' || inv === 'daily') {
-    next.setDate(next.getDate() + 1);
-  } else if (inv === '7' || inv === 'weekly') {
-    next.setDate(next.getDate() + 7);
-  } else if (inv === '14' || inv === 'bi-weekly') {
-    next.setDate(next.getDate() + 14);
-  } else if (inv === '28') {
-    next.setDate(next.getDate() + 28);
-  } else if (inv === '30' || inv === 'monthly') {
-    next.setMonth(next.getMonth() + 1);
-    // Adjust to the lease's due_date (day of month) if set
-    if (lease.due_date) {
-      const maxDay = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
-      next.setDate(Math.min(Number(lease.due_date), maxDay));
-    }
-  } else if (inv === '60' || inv === 'bi-monthly') {
-    next.setMonth(next.getMonth() + 2);
-    if (lease.due_date) {
-      const maxDay = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
-      next.setDate(Math.min(Number(lease.due_date), maxDay));
-    }
-  } else if (inv === '90' || inv === 'quarterly') {
-    next.setMonth(next.getMonth() + 3);
-    if (lease.due_date) {
-      const maxDay = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
-      next.setDate(Math.min(Number(lease.due_date), maxDay));
-    }
-  } else if (inv === '180' || inv === 'bi-annually') {
-    next.setMonth(next.getMonth() + 6);
-  } else if (inv === '365' || inv === 'annually') {
-    next.setFullYear(next.getFullYear() + 1);
-  } else {
-    // Default: treat as monthly
-    next.setMonth(next.getMonth() + 1);
-  }
-
-  // If calculated date is still in the past, keep advancing
-  const now = new Date();
-  now.setHours(0, 0, 0, 0);
-  let safety = 0;
-  while (next < now && safety < 500) {
-    const prev = new Date(next);
-    // Re-apply the same increment
-    if (inv === '1' || inv === 'daily') { next.setDate(next.getDate() + 1); }
-    else if (inv === '7' || inv === 'weekly') { next.setDate(next.getDate() + 7); }
-    else if (inv === '14' || inv === 'bi-weekly') { next.setDate(next.getDate() + 14); }
-    else if (inv === '28') { next.setDate(next.getDate() + 28); }
-    else if (inv === '30' || inv === 'monthly') {
-      next.setMonth(next.getMonth() + 1);
-      if (lease.due_date) {
-        const maxDay = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
-        next.setDate(Math.min(Number(lease.due_date), maxDay));
-      }
-    }
-    else if (inv === '60' || inv === 'bi-monthly') { next.setMonth(next.getMonth() + 2); }
-    else if (inv === '90' || inv === 'quarterly') { next.setMonth(next.getMonth() + 3); }
-    else if (inv === '180' || inv === 'bi-annually') { next.setMonth(next.getMonth() + 6); }
-    else if (inv === '365' || inv === 'annually') { next.setFullYear(next.getFullYear() + 1); }
-    else { next.setMonth(next.getMonth() + 1); }
-    safety++;
-    if (next.getTime() === prev.getTime()) break; // prevent infinite loop
-  }
-
-  // Don't return a date past the lease end
-  if (lease.end_date && next > new Date(lease.end_date)) return null;
-
-  return next.toISOString().split('T')[0];
-}
 
 // GET /api/tenant/:id/leases - Get tenant leases
 router.get('/:id/leases', authenticate, requirePermission('LANDLORD/TENANT_DETAIL'), async (req, res) => {
