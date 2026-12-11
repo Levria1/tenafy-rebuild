@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { Form, Input, InputNumber, Select, DatePicker, Button, message, Row, Col, Divider, Upload, Spin } from 'antd';
+import { Form, Input, InputNumber, Select, Button, message, Row, Col, Divider, Upload, Spin } from 'antd';
 import { UploadOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import MainLayout from '../../../../../components/Layout';
@@ -81,8 +81,7 @@ function CreatePaymentPage() {
         form.setFieldsValue({
           type: inv.type != null ? Number(inv.type) : 0,
           tenant_id: inv.tenant_id ? String(inv.tenant_id) : undefined,
-          dueOn: inv.due_on ? dayjs(inv.due_on) : undefined,
-          payment_date: dayjs(),
+          dueOn: inv.due_on ? dayjs(inv.due_on).format('YYYY-MM-DD') : undefined,
           category: inv.category ? String(inv.category) : undefined,
         });
       }
@@ -102,7 +101,7 @@ function CreatePaymentPage() {
         account_setting_id: values.account_setting_id,
         payment_setting_id: values.payment_setting_id || null,
         tenant_id: invoiceData ? invoiceData.tenant_id : (values.tenant_id || null),
-        payment_date: values.payment_date?.format('YYYY-MM-DD') || null,
+        payment_date: values.payment_date || null,
         amount: values.amount,
         category: invoiceData?.category || values.category || null,
         invoice_code: invoiceData?.invoice_code || null,
@@ -153,7 +152,7 @@ function CreatePaymentPage() {
     <MainLayout>
       <h1 style={{ marginBottom: 16 }}>Create Payment</h1>
 
-      <Form form={form} layout="vertical" onFinish={onFinish} initialValues={{ payment_date: dayjs() }}>
+      <Form form={form} layout="vertical" onFinish={onFinish} initialValues={{ payment_date: dayjs().format('YYYY-MM-DD') }}>
         {/* Row 1: Entry Type, Payee/Payer, Account, Payment Method */}
         <div style={{ background: '#f8f9fb', border: '1px solid #e8e8e8', borderTop: '3px solid #1890ff', padding: '20px 24px', marginBottom: 0 }}>
           <Row gutter={16}>
@@ -214,12 +213,12 @@ function CreatePaymentPage() {
           <Row gutter={16}>
             <Col xs={24} sm={12} md={6}>
               <Form.Item name="dueOn" label={optionalLabel('Due On')}>
-                <DatePicker style={{ width: '100%' }} disabled />
+                <Input type="date" disabled />
               </Form.Item>
             </Col>
             <Col xs={24} sm={12} md={6}>
               <Form.Item name="payment_date" label={optionalLabel('Payment Date')}>
-                <DatePicker style={{ width: '100%' }} placeholder="Select payment date" />
+                <Input type="date" />
               </Form.Item>
             </Col>
             {invoiceData?.invoice_code && (
