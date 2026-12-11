@@ -151,6 +151,22 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
   router.get('/jobs', staffLimited, auth, read, handle(async (req, res) => success(res, (await store.list(req.pool, req.user.orgId)).map(workflow.publicJob))));
   router.get('/workstation', staffLimited, auth, read, handle(async (req, res) => success(res, workstation(req.user.orgId))));
   router.get('/jobs/:id', staffLimited, auth, read, handle(async (req, res) => success(res, workflow.publicJob(await store.get(req.pool, req.user.orgId, req.params.id)))));
+  router.post('/jobs/:id/submission', staffLimited, auth, edit, handle(async (req, res) => {
+    const { submitted_on: submittedOn, instrument_reference: reference, version } = req.body || {};
+    if (!workflow.validRecordedDate(submittedOn) || !workflow.isIrdReference(reference) || !Number.isSafeInteger(version) || version < 1) {
+      throw new workflow.StampingError('Enter the actual submission date and IRD instrument reference.');
+    }
+    const job = await store.recordSubmission(req.pool, { orgId: req.user.orgId, jobId: req.params.id, userId: req.user.id, version, submittedOn, reference });
+    success(res, workflow.publicJob(job));
+  }));
+  router.post('/jobs/:id/payment', staffLimited, auth, edit, handle(async (req, res) => {
+    const { paid_on: paidOn, confirmed_payment: confirmed, version } = req.body || {};
+    if (confirmed !== true || !workflow.validRecordedDate(paidOn) || !Number.isSafeInteger(version) || version < 1) {
+      throw new workflow.StampingError('Confirm the payment and enter the actual payment date.');
+    }
+    const job = await store.recordPayment(req.pool, { orgId: req.user.orgId, jobId: req.params.id, userId: req.user.id, version, paidOn });
+    success(res, workflow.publicJob(job));
+  }));
   router.post('/jobs/:id/uncertain', staffLimited, auth, edit, handle(async (req, res) => success(res, workflow.publicJob(await store.markUncertain(req.pool, req.user.orgId, req.params.id, req.user.id)))));
   router.post('/jobs/:id/confirm-no-filing', staffLimited, auth, edit, handle(async (req, res) => {
     const { confirmed_no_filing: confirmed, version } = req.body || {};

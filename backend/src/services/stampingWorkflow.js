@@ -163,6 +163,9 @@ function reviewedPayload(base, edits) {
 function validDate(s) {
   return /^\d{4}-\d{2}-\d{2}$/.test(s || '') && !Number.isNaN(Date.parse(s)) && new Date(s).toISOString().slice(0, 10) === s;
 }
+const hongKongDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Hong_Kong', dateStyle: 'short' });
+const validRecordedDate = value => typeof value === 'string' && validDate(value)
+  && value >= '1000-01-01' && value <= hongKongDate.format(new Date());
 function validatePayload(p) {
   const errors = [];
   const requireText = (value, label) => {
@@ -192,7 +195,7 @@ function validatePayload(p) {
 }
 function hasFilingRecord(job) {
   return job.status === 'stamped' || Boolean(
-    job.instrument_reference || job.certificate_file_id || job.certificate_number || job.amount_paid != null
+    job.instrument_reference || job.submitted_on || job.paid_on || job.certificate_file_id || job.certificate_number || job.amount_paid != null
   );
 }
 
@@ -202,7 +205,7 @@ function canRetryWithoutFiling(job) {
 
 function publicJob(row) {
   if (!row) return null;
-  const keys = ['id', 'org_id', 'request_id', 'signed_file_id', 'status', 'version', 'payload_hash', 'instrument_reference', 'amount_due', 'certificate_number', 'amount_paid', 'certificate_file_id', 'error_code', 'created_at', 'updated_at'];
+  const keys = ['id', 'org_id', 'request_id', 'signed_file_id', 'status', 'version', 'payload_hash', 'instrument_reference', 'submitted_on', 'paid_on', 'amount_due', 'certificate_number', 'amount_paid', 'certificate_file_id', 'error_code', 'created_at', 'updated_at'];
   return {
     ...Object.fromEntries(keys.map(k => [k, row[k] ?? null])),
     remote_queued: row.status === 'ready' && row.ticket_hash == null && Number(row.ticket_valid) === 1,
@@ -210,4 +213,4 @@ function publicJob(row) {
     can_retry_without_filing: canRetryWithoutFiling(row),
   };
 }
-module.exports = { newId, hash, isIrdReference, StampingError, signCapability, readCapability, transition, buildWorkstationPayload, reviewedPayload, validatePayload, validateWorkstationPayload, hasFilingRecord, canRetryWithoutFiling, publicJob };
+module.exports = { newId, hash, isIrdReference, StampingError, signCapability, readCapability, transition, buildWorkstationPayload, reviewedPayload, validatePayload, validateWorkstationPayload, hasFilingRecord, canRetryWithoutFiling, publicJob, validRecordedDate };
