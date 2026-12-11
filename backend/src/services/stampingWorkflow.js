@@ -82,7 +82,7 @@ function buildWorkstationPayload(ctx) {
     warning('signed_template_missing', 'The signed template version could not be found. Enter the landlord details from the signed PDF.');
   } else if (ctx.signedTemplateHtml) {
     const text = ctx.signedTemplateHtml.replace(/<\s*(?:br\b|\/(?:p|div|tr|td|li)\b)[^>]*>/gi, '\n')
-      .replace(/<[^>]+>/g, ' ').replace(/&amp;/gi, '&').replace(/&nbsp;/gi, ' ');
+      .replace(/<[^>]+>/g, ' ').replace(/&(?:amp|nbsp);/gi, entity => entity.toLowerCase() === '&amp;' ? '&' : ' ');
     const matches = [...text.matchAll(/Landlord(?:['’]|&(?:rsquo|apos);|&#39;)s[^\S\n]+Registered[^\S\n]+Address[^\S\n]*:?[ \t]*([^\n]{1,500})/gi)];
     const addresses = [...new Set(matches.map(match => match[1].trim())
       .filter(value => value && !/[{}:]/.test(value)))];

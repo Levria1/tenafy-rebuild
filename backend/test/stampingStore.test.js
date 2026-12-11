@@ -61,7 +61,9 @@ test('synthetic organisation: migration twice, signed-document launch, review-on
   const claim=async ticket=>call('POST','/companion/claim',{ticket},{'Content-Type':'application/json'});
   const token=res=>new URL(res.body.data.launch_uri).searchParams.get('ticket');
   const event=(session,status,extra={})=>call('POST','/companion/events',{status,...extra},{Authorization:`Bearer ${session}`,'Content-Type':'application/json'});
-  assert.equal((await call('GET','/jobs',undefined,{})).status,401);
+  const anonymous=await fetch(base+'/jobs');
+  assert.equal(anonymous.status,401);
+  assert.equal(anonymous.headers.get('ratelimit-limit'),'300');
   assert.equal((await call('POST','/requests/500/launch',{},{...staff,'x-staff-role':'reader'})).status,403);
   assert.equal((await call('GET','/requests/500',undefined,{...staff,'x-staff-org':'2'})).status,404);
   assert.equal((await call('POST','/requests/500/launch',{payload:{}})).status,400);

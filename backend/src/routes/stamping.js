@@ -24,6 +24,7 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
   const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024, files: 1, fields: 4 } });
   const limited = rateLimit({ windowMs: 60000, max: 60, standardHeaders: true, legacyHeaders: false });
   const pollLimited = rateLimit({ windowMs: 60000, max: 30, standardHeaders: true, legacyHeaders: false });
+  const staffLimited = rateLimit({ windowMs: 60000, max: 300, standardHeaders: true, legacyHeaders: false });
   const workstationConfigured = /^\d{1,20}$/.test(workstationOrg || '') && /^[a-f0-9]{64}$/.test(workstationDigest || '');
   let lastPoll = 0;
   const workstation = orgId => ({
@@ -145,14 +146,13 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
 
   // Staff endpoints use the existing lease edit permission. Helper capabilities
   // have a different signing key and cannot authenticate to any staff endpoint.
-  router.use(auth);
   const read = permission('LANDLORD/LEASING_LIST', 'LANDLORD/LEASING_DETAIL');
   const edit = permission('LANDLORD/LEASING_EDIT');
-  router.get('/jobs', read, handle(async (req, res) => success(res, (await store.list(req.pool, req.user.orgId)).map(workflow.publicJob))));
-  router.get('/workstation', read, handle(async (req, res) => success(res, workstation(req.user.orgId))));
-  router.get('/jobs/:id', read, handle(async (req, res) => success(res, workflow.publicJob(await store.get(req.pool, req.user.orgId, req.params.id)))));
-  router.post('/jobs/:id/uncertain', edit, handle(async (req, res) => success(res, workflow.publicJob(await store.markUncertain(req.pool, req.user.orgId, req.params.id, req.user.id)))));
-  router.post('/jobs/:id/confirm-no-filing', edit, handle(async (req, res) => {
+  router.get('/jobs', staffLimited, auth, read, handle(async (req, res) => success(res, (await store.list(req.pool, req.user.orgId)).map(workflow.publicJob))));
+  router.get('/workstation', staffLimited, auth, read, handle(async (req, res) => success(res, workstation(req.user.orgId))));
+  router.get('/jobs/:id', staffLimited, auth, read, handle(async (req, res) => success(res, workflow.publicJob(await store.get(req.pool, req.user.orgId, req.params.id)))));
+  router.post('/jobs/:id/uncertain', staffLimited, auth, edit, handle(async (req, res) => success(res, workflow.publicJob(await store.markUncertain(req.pool, req.user.orgId, req.params.id, req.user.id)))));
+  router.post('/jobs/:id/confirm-no-filing', staffLimited, auth, edit, handle(async (req, res) => {
     const { confirmed_no_filing: confirmed, version } = req.body || {};
     if (confirmed !== true || !Number.isSafeInteger(version) || version < 1) {
       throw new workflow.StampingError('Confirm there is no existing IRD application or payment for this job.');
@@ -162,14 +162,14 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
     });
     success(res, workflow.publicJob(job));
   }));
-  router.get('/requests/:id', read, handle(async (req, res) => {
+  router.get('/requests/:id', staffLimited, auth, read, handle(async (req, res) => {
     const ctx = await context(req.pool, req.user.orgId, req.params.id);
     const payload = workflow.buildWorkstationPayload(ctx);
     const job = await store.existing(req.pool, req.user.orgId, req.params.id);
     success(res, { payload, job: workflow.publicJob(job), reviewed_payload: job?.payload_json || null,
       source_changed: !!job && job.source_hash !== sourceHash(ctx), workstation: workstation(req.user.orgId) });
   }));
-  router.post('/requests/:id/launch', edit, handle(async (req, res) => {
+  router.post('/requests/:id/launch', staffLimited, auth, edit, handle(async (req, res) => {
     if (req.body.confirmed_signed_details !== true) throw new workflow.StampingError('Confirm these details against the signed agreement.');
     const remote = req.body.remote === true;
     if (remote && !workstation(req.user.orgId).available) throw new workflow.StampingError('TaneStaff is offline or busy. Wait for the workstation to become available.', 409);
@@ -182,8 +182,8 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
       makeTicket: jobId => workflow.signCapability(secret, { orgId: req.user.orgId, jobId, purpose: 'launch' }, '5m') });
     success(res, { job: workflow.publicJob(result.job), launch_uri: remote ? null : `tenafy-stamp://run?ticket=${encodeURIComponent(result.ticket)}` });
   }));
-  router.post('/jobs/:id/certificate', edit, receivePdf, handle(acceptCertificate));
-  router.get('/jobs/:id/xml', read, handle(async (req, res) => {
+  router.post('/jobs/:id/certificate', staffLimited, auth, edit, receivePdf, handle(acceptCertificate));
+  router.get('/jobs/:id/xml', staffLimited, auth, read, handle(async (req, res) => {
     const job = await store.get(req.pool, req.user.orgId, req.params.id);
     res.type('application/xml'); res.setHeader('Content-Disposition', 'attachment; filename="ird-tenancy.xml"');
     res.send(buildStampingXml(job.payload_json));
@@ -197,12 +197,12 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
     if (!candidate.startsWith(root + path.sep) || !fs.existsSync(candidate) || !fs.realpathSync(candidate).startsWith(root + path.sep)) throw new workflow.StampingError('PDF not found.', 404);
     res.type('application/pdf'); res.setHeader('Content-Disposition', 'inline; filename="contract-document.pdf"'); res.sendFile(candidate);
   }
-  router.get('/requests/:id/document', read, handle(async (req, res) => {
+  router.get('/requests/:id/document', staffLimited, auth, read, handle(async (req, res) => {
     const ctx = await context(req.pool, req.user.orgId, req.params.id);
     if (!ctx.request.signed_file_id) throw new workflow.StampingError('Signed PDF is missing.', 404);
     await streamPdf(req, res, ctx.request.signed_file_id);
   }));
-  router.get('/jobs/:id/certificate', read, handle(async (req, res) => {
+  router.get('/jobs/:id/certificate', staffLimited, auth, read, handle(async (req, res) => {
     const job = await store.get(req.pool, req.user.orgId, req.params.id);
     if (!job.certificate_file_id) throw new workflow.StampingError('Certificate not yet recorded.', 404);
     await streamPdf(req, res, job.certificate_file_id);
