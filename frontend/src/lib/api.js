@@ -777,3 +777,18 @@ export const master = {
 };
 
 export default api;
+
+// Stamping is per signed document; the Windows helper has its own scoped auth.
+export const stamping = {
+  jobs: () => api.get('/api/stamping/jobs'),
+  job: (id) => api.get(`/api/stamping/jobs/${id}`),
+  context: (id) => api.get(`/api/stamping/requests/${id}`),
+  workstation: () => api.get('/api/stamping/workstation'),
+  launch: (id, body) => api.post(`/api/stamping/requests/${id}/launch`, body),
+  markUncertain: (id) => api.post(`/api/stamping/jobs/${id}/uncertain`),
+  confirmNoFiling: (id, version) => api.post(`/api/stamping/jobs/${id}/confirm-no-filing`, { confirmed_no_filing: true, version }),
+  attachCertificate: (id, body) => api.post(`/api/stamping/jobs/${id}/certificate`, body, {headers:{'Content-Type':'multipart/form-data'}}),
+  certificate: (id) => api.get(`/api/stamping/jobs/${id}/certificate`, {responseType:'blob'}),
+  document: (id) => api.get(`/api/stamping/requests/${id}/document`, {responseType:'blob'}),
+  xml: (id) => api.get(`/api/stamping/jobs/${id}/xml`, {responseType:'blob'}),
+};

@@ -1,5 +1,6 @@
 'use client';
 
+import StampingControl from '../../../../components/StampingControl';
 import { Suspense, useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter, useParams, useSearchParams } from 'next/navigation';
 import { Card, Descriptions, Button, Space, Tag, Tabs, Table, message, Input, Divider, Popconfirm, Modal, DatePicker, Alert, Checkbox, InputNumber, Upload, Dropdown, Menu, Tooltip } from 'antd';
@@ -1327,6 +1328,9 @@ function LeasingDetailPageInner() {
                           <Button size="small" onClick={() => window.open(`/api/file/preview/${d.signed_file_id}`, '_blank')}>
                             View signed
                           </Button>
+                        )}
+                        {st === 3 && d.signed_file_id && (
+                          <StampingControl requestId={d.id} />
                         )}
                         {/* The document as it was SENT. Without this there is no way to check what
                             a signer actually received until they sign — and the full-term draft is

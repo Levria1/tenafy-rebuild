@@ -18,6 +18,21 @@ Track all changes made per session. Update at the end of each session.
 
 ---
 
+## Session: Simplify stamping review (2026-12-11)
+
+- Stamping opens with an agreement summary and the signed PDF. Missing required details link directly to their fields. Edits require a fresh confirmation.
+- The footer shows the current action. Workstation alternatives and recovery tools sit under Other options, and the certificate form opens after staff choose to record it.
+
+## Session: Prefill stamping details from Tenafy (2026-12-11)
+
+- Legacy signers without a tenant link can reuse ID details from a unique participant on the same lease. The original signer name must match, and the email must match when the signing record has one. The signed name is kept for the stamping form.
+- The IRD area recognises Tenafy’s local property labels, including Sheung Wan and Mong Kok. Staff can copy the current unit address to a tenant’s correspondence field and review it before preparing.
+
+## Session: Retry an unfiled stamping attempt (2026-12-10)
+
+- Staff can return a review or verification job to Ready after checking eTAX for a draft, submitted application or payment. Tenafy records who confirmed the retry, revokes the previous launch and session, and keeps the attempt history.
+- Recorded filing references, payments and certificates prevent another preparation. A completed certificate remains viewable with the recorded filing details.
+
 ## Session: Build helper support for ten enabled bank accounts (2026-11-20)
 
 - Owner selected the ten enabled Xero mappings; twenty Ignore entries untouched.

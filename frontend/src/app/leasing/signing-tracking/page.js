@@ -8,7 +8,8 @@ import { useRouter } from 'next/navigation';
 import MainLayout from '../../../components/Layout';
 import MobileCardList from '../../../components/mobile/MobileCardList';
 import useIsMobile from '../../../hooks/useIsMobile';
-import { leasing, signature } from '../../../lib/api';
+import { leasing, signature, stamping } from '../../../lib/api';
+import StampingControl from '../../../components/StampingControl';
 
 const { RangePicker } = DatePicker;
 const { Text, Title } = Typography;
@@ -77,6 +78,8 @@ function Building({ row }) {
 export default function SigningTrackingPage() {
   const { isMobile } = useIsMobile();
   const [rows, setRows] = useState([]);
+  const [stampJobs, setStampJobs] = useState({});
+  useEffect(() => { stamping.jobs().then(res => setStampJobs(Object.fromEntries((res.data.data || []).map(j => [String(j.request_id), j])))).catch(() => {}); }, []);
   const [loading, setLoading] = useState(true);
   const [range, setRange] = useState(null);
   const [statuses, setStatuses] = useState([]);
@@ -227,7 +230,7 @@ export default function SigningTrackingPage() {
     { title: 'Signed Status', key: 'signed', width: 330,
       sorter: (a, b) => STATUS_ORDER.indexOf(a.signed_status) - STATUS_ORDER.indexOf(b.signed_status),
       render: (_, row) => <Space size={8} wrap><SignedStatus row={row} />{statusAction(row)}</Space> },
-    { title: 'Stamp Status', key: 'stamp', width: 100, render: () => <Tooltip title="Coming soon"><Text type="secondary">—</Text></Tooltip> },
+    { title: 'Stamp Status', key: 'stamp', width: 240, render: (_, row) => row.signed_status === 'signed' && row.request_id && !row.needs_completion ? <StampingControl requestId={row.request_id} initialJob={stampJobs[String(row.request_id)]} onChange={job => setStampJobs(prev => ({...prev, [String(row.request_id)]: job}))} /> : '—' },
     { title: 'Lease', key: 'lease', width: 110, fixed: 'right', sorter: (a, b) => byText(a.lease_no, b.lease_no), render: (_, row) => <Link href={`/leasing/${row.lease_id}/detail`}>{row.lease_no || 'Lease'} →</Link> },
   ];
 
