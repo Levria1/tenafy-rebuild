@@ -35,7 +35,8 @@ async function existing(pool, orgId, requestId) {
 }
 async function list(pool, orgId) {
   const [rows] = await pool.execute(`SELECT *, (ticket_expires_at > UTC_TIMESTAMP()) AS ticket_valid
-    FROM stamping_job WHERE org_id = ? ORDER BY updated_at DESC LIMIT 2000`, [orgId]);
+    FROM stamping_job WHERE org_id = ?
+    ORDER BY (status = 'payment_pending' AND submitted_on IS NOT NULL) DESC, updated_at DESC LIMIT 2000`, [orgId]);
   return rows.map(decode);
 }
 // A ready job with an expiry and no ticket hash is reserved for the paired workstation.
@@ -103,6 +104,35 @@ async function advance(pool, { orgId, jobId, session, status, details, sourceHas
     return result;
   });
 }
+async function recordSubmission(pool, { orgId, jobId, userId, version, reference, submittedOn }) {
+  return transaction(pool, async conn => {
+    const job = await get(conn, orgId, jobId, true);
+    if (job.submitted_on === submittedOn && job.instrument_reference === reference) return job;
+    if (Number(job.version) !== version || job.submitted_on || job.paid_on || job.certificate_file_id ||
+      !['review_ready', 'uncertain', 'payment_pending'].includes(job.status) || job.amount_due == null ||
+      (job.instrument_reference && job.instrument_reference !== reference)) {
+      throw new StampingError('Check the existing stamping job before recording a submission.', 409);
+    }
+    const result = await update(conn, job, { status: 'payment_pending', submitted_on: submittedOn,
+      instrument_reference: reference, session_hash: null, error_code: null });
+    await event(conn, orgId, job.id, 'submission_recorded', { type: 'staff', id: userId });
+    return result;
+  });
+}
+async function recordPayment(pool, { orgId, jobId, userId, version, paidOn }) {
+  return transaction(pool, async conn => {
+    const job = await get(conn, orgId, jobId, true);
+    if (job.paid_on === paidOn) return job;
+    if (Number(job.version) !== version || job.status !== 'payment_pending' || !job.submitted_on ||
+      !job.instrument_reference || job.paid_on || job.amount_due == null) {
+      throw new StampingError('Record the IRD submission before confirming payment.', 409);
+    }
+    if (paidOn < job.submitted_on) throw new StampingError('The payment date cannot be before submission.');
+    const result = await update(conn, job, { status: 'paid', paid_on: paidOn, amount_paid: job.amount_due });
+    await event(conn, orgId, job.id, 'payment_recorded', { type: 'staff', id: userId });
+    return result;
+  });
+}
 async function certificate(pool, { orgId, jobId, userId, reference, number, amount, pdf, saveFile }) {
   return transaction(pool, async conn => {
     const job = await get(conn, orgId, jobId, true);
@@ -110,7 +140,8 @@ async function certificate(pool, { orgId, jobId, userId, reference, number, amou
       if (job.instrument_reference !== reference || job.certificate_number !== number || Number(job.amount_paid) !== Number(amount)) throw new StampingError('Conflicting certificate.', 409);
       return job;
     }
-    if (!['review_ready', 'payment_pending', 'uncertain'].includes(job.status) ||
+    if (!['review_ready', 'payment_pending', 'uncertain', 'paid'].includes(job.status) ||
+      (job.submitted_on && job.status !== 'paid') ||
       (job.status === 'payment_pending' && !job.instrument_reference) ||
       (job.instrument_reference && job.instrument_reference !== reference)) {
       throw new StampingError('Match the certificate to the recorded IRD application before marking it stamped.', 409);
@@ -127,7 +158,7 @@ async function certificate(pool, { orgId, jobId, userId, reference, number, amou
 async function markUncertain(pool, orgId, jobId, userId) {
   return transaction(pool, async conn => {
     const job = await get(conn, orgId, jobId, true);
-    if (!['preparing', 'review_ready', 'verification_required', 'submission_pending', 'payment_pending'].includes(job.status)) throw new StampingError('This job cannot be moved to verification.', 409);
+    if (job.submitted_on || !['preparing', 'review_ready', 'verification_required', 'submission_pending', 'payment_pending'].includes(job.status)) throw new StampingError('This job cannot be moved to verification.', 409);
     const result = await update(conn, job, { status: 'uncertain', session_hash: null, error_code: 'staff_verification_required' });
     await event(conn, orgId, job.id, 'uncertain', { type: 'staff', id: userId });
     return result;
@@ -147,4 +178,4 @@ async function confirmNoFiling(pool, { orgId, jobId, userId, version }) {
   });
 }
 
-module.exports = { get, existing, list, nextRemote, prepare, claim, authorizeSession, advance, certificate, markUncertain, confirmNoFiling };
+module.exports = { get, existing, list, nextRemote, prepare, claim, authorizeSession, advance, recordSubmission, recordPayment, certificate, markUncertain, confirmNoFiling };

@@ -3,12 +3,17 @@
 import { useEffect, useState } from 'react';
 import { Alert, Button, Checkbox, Col, Descriptions, Dropdown, Form, Input, Modal, Row, Select, Space, Tag, Typography, Upload, message } from 'antd';
 import { stamping } from '../lib/api';
+import { useAuth } from './Layout';
 
 const { Text } = Typography;
-const labels = { ready: 'Ready', preparing: 'Preparing', review_ready: 'Review in eTAX', verification_required: 'Verification needed', submission_pending: 'Submitting — verify before retry', payment_pending: 'Awaiting payment', uncertain: 'Verify in IRD', failed: 'Preparation stopped', stamped: 'Stamped' };
-const running = ['preparing', 'review_ready', 'verification_required', 'submission_pending', 'payment_pending'];
+const labels = { ready: 'Ready', preparing: 'Preparing', review_ready: 'Review in eTAX', verification_required: 'Verification needed', submission_pending: 'Submitting — verify before retry', payment_pending: 'Awaiting payment', paid: 'Paid · certificate needed', uncertain: 'Verify in IRD', failed: 'Preparation stopped', stamped: 'Stamped · paid' };
+const running = ['preparing', 'review_ready', 'verification_required', 'submission_pending'];
 const mutable = job => !job || (!job.filing_recorded && !job.remote_queued && ['ready', 'failed'].includes(job.status));
-const jobLabel = job => job.remote_queued ? 'Queued on TanePayments' : (labels[job.status] || job.status);
+export const isUnpaidStamp = job => job?.status === 'payment_pending' && Boolean(job.submitted_on);
+const jobLabel = job => job.remote_queued ? 'Queued on TanePayments' : isUnpaidStamp(job) ? 'Submitted · unpaid' : (labels[job.status] || job.status);
+const jobColor = job => isUnpaidStamp(job) ? 'red' : ['paid', 'stamped'].includes(job.status) ? 'green'
+  : ['uncertain', 'submission_pending'].includes(job.status) ? 'orange' : 'blue';
+const todayInHongKong = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Hong_Kong', dateStyle: 'short' }).format(new Date());
 const areas = { H: 'Hong Kong', K: 'Kowloon', N: 'New Territories' };
 const idTypes = { hkid: 'HKID', passport: 'Passport', business_registration: 'Business registration' };
 const money = new Intl.NumberFormat('en-HK', { style: 'currency', currency: 'HKD' });
@@ -52,6 +57,8 @@ async function openPdf(request) {
 }
 
 export default function StampingControl({ requestId, initialJob, onChange }) {
+  const { hasPermission } = useAuth();
+  const canEdit = hasPermission?.('LANDLORD/LEASING_EDIT');
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [job, setJob] = useState(initialJob || null);
@@ -63,6 +70,10 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
   const [certificate, setCertificate] = useState(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [certificateOpen, setCertificateOpen] = useState(false);
+  const [recordStep, setRecordStep] = useState(null);
+  const [recording, setRecording] = useState(false);
+  const [recordError, setRecordError] = useState('');
+  const [recordForm] = Form.useForm();
   const [fieldToFocus, setFieldToFocus] = useState(null);
   const [certForm] = Form.useForm();
   const [form] = Form.useForm();
@@ -107,18 +118,39 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
     return () => { stopped = true; clearTimeout(timer); };
   }, [open, workstation?.configured]);
 
-  const show = async () => {
+  const show = async (showCertificate = false) => {
     setOpen(true); setLoading(true); setError(''); setConfirmed(false); setLaunchUri(''); setWorkstation(null);
-    setContext(null); setDetailsOpen(false); setFieldToFocus(null); setCertificateOpen(false); setCertificate(null);
+    setContext(null); setDetailsOpen(false); setFieldToFocus(null); setCertificateOpen(showCertificate); setCertificate(null);
     try {
       const { data } = await stamping.context(requestId);
-      setContext(data.data); setJob(data.data.job);
+      setContext(data.data); setJob(data.data.job); onChange?.(data.data.job);
       setWorkstation(data.data.workstation);
       const p = data.data.source_changed && mutable(data.data.job) ? data.data.payload : (data.data.reviewed_payload || data.data.payload);
       form.resetFields(); form.setFieldsValue(p);
       certForm.setFieldsValue({ instrument_reference: data.data.job?.instrument_reference, amount_paid: data.data.job?.amount_due });
     } catch (e) { setError(e.response?.data?.message || 'Unable to load this signed contract.'); }
     finally { setLoading(false); }
+  };
+  const startRecording = step => {
+    setRecordError('');
+    setRecordStep({ step, job });
+  };
+  const saveRecording = async values => {
+    const { step, job: reviewedJob } = recordStep;
+    const submitting = step === 'submission';
+    setRecording(true);
+    setRecordError('');
+    try {
+      const body = { ...values, version: Number(reviewedJob.version) };
+      const res = submitting
+        ? await stamping.recordSubmission(reviewedJob.id, { ...body, instrument_reference: values.instrument_reference.trim() })
+        : await stamping.recordPayment(reviewedJob.id, { ...body, confirmed_payment: true });
+      setJob(res.data.data); onChange?.(res.data.data);
+      setRecordStep(null);
+      message.success(submitting ? 'Stamp submission recorded.' : 'Stamp payment recorded.');
+    } catch (e) {
+      setRecordError(e.response?.data?.message || 'Could not save. Check the stamping job and try again.');
+    } finally { setRecording(false); }
   };
   const focusField = fieldPath => { setDetailsOpen(true); setFieldToFocus(fieldPath); };
   const launch = async (remote) => {
@@ -204,7 +236,13 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
   const locked = !mutable(job);
   const missing = context && !locked ? missingFields(values) : [];
   const sourceWarnings = (context?.payload?.warnings || []).filter(w => !resolvedWarnings.has(w.code));
-  const canRecordCertificate = ['review_ready', 'payment_pending', 'uncertain'].includes(job?.status);
+  const canRecordSubmission = canEdit && !job?.submitted_on && job?.amount_due != null
+    && ['review_ready', 'payment_pending', 'uncertain'].includes(job?.status);
+  const canRecordPayment = canEdit && isUnpaidStamp(job);
+  const canRecordCertificate = canEdit && (job?.status === 'paid'
+    || (!job?.submitted_on && ['review_ready', 'payment_pending', 'uncertain'].includes(job?.status)));
+  const nextStep = canRecordPayment ? 'payment' : canRecordSubmission ? 'submission' : null;
+  const nextAction = nextStep === 'payment' ? 'Record payment' : 'Record submission';
   const workstationConfigured = Boolean(workstation?.configured);
   const canPrepare = confirmed && !missing.length;
   const draftFields = values.address || {};
@@ -219,7 +257,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch { message.error('Check the area, address and required details before exporting XML.'); }
   } });
-  if (running.includes(job?.status)) options.push({ key: 'verify', label: 'Verify existing application', onClick: markUncertain });
+  if (!job?.submitted_on && (running.includes(job?.status) || job?.status === 'payment_pending')) options.push({ key: 'verify', label: 'Verify existing application', onClick: markUncertain });
   if (job?.can_retry_without_filing && job.status !== 'uncertain') options.push({ key: 'retry', label: 'Confirm no filing and retry', onClick: confirmNoFiling });
   const optionMenu = options.length > 0 && <Dropdown menu={{ items: options }} trigger={['click']}><Button type="link">Other options</Button></Dropdown>;
   const footer = context && (
@@ -245,7 +283,8 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
           </Button>}
           {locked && job?.status === 'uncertain' && job.can_retry_without_filing
             && <Button onClick={confirmNoFiling}>Confirm no filing and retry</Button>}
-          {canRecordCertificate && !certificateOpen && <Button type="primary" onClick={() => setCertificateOpen(true)}>Record stamp certificate</Button>}
+          {nextStep && !certificateOpen && <Button type="primary" onClick={() => startRecording(nextStep)}>{nextAction}</Button>}
+          {canRecordCertificate && !nextStep && !certificateOpen && <Button type="primary" onClick={() => setCertificateOpen(true)}>Record stamp certificate</Button>}
           {canRecordCertificate && certificateOpen && <Button type="primary" onClick={uploadCertificate} loading={loading}>Verify and attach certificate</Button>}
           {job?.certificate_file_id && <Button onClick={() => openPdf(() => stamping.certificate(job.id)).catch(() => message.error('Unable to open certificate.'))}>View stamp certificate</Button>}
         </Space>
@@ -253,9 +292,16 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
     </Space>
   );
   return <>
-    <Space size={4} wrap>
-      {job && <Tag color={job.status === 'stamped' ? 'green' : ['uncertain', 'submission_pending'].includes(job.status) ? 'orange' : 'blue'}>{jobLabel(job)}</Tag>}
-      <Button size="small" onClick={show}>{job ? 'Stamping details' : 'Prepare stamping'}</Button>
+    <Space size={4} direction={job?.submitted_on ? 'vertical' : 'horizontal'} wrap>
+      {job && <Tag color={jobColor(job)}>{jobLabel(job)}</Tag>}
+      {job?.submitted_on && <Text type="secondary" style={{ fontSize: 12 }}>Submitted {showDate(job.submitted_on)}</Text>}
+      {job?.paid_on && <Text type="secondary" style={{ fontSize: 12 }}>Paid {showDate(job.paid_on)}</Text>}
+      {isUnpaidStamp(job) && job.amount_due != null && <Text type="secondary" style={{ fontSize: 12 }}>{money.format(job.amount_due)} due</Text>}
+      <Space size={4} wrap>
+        {nextStep && <Button type="link" size="small" style={{ paddingInline: 0 }} onClick={() => startRecording(nextStep)}>{nextAction}</Button>}
+        {job?.status === 'paid' && canRecordCertificate && <Button type="link" size="small" style={{ paddingInline: 0 }} onClick={() => show(true)}>Record stamp certificate</Button>}
+        <Button size="small" onClick={() => show()}>{job ? 'Stamping details' : 'Prepare stamping'}</Button>
+      </Space>
     </Space>
     <Modal open={open} title="Stamp this signed contract" width={920} onCancel={() => setOpen(false)} footer={footer}
       styles={{ body: { maxHeight: '65vh', overflowY: 'auto' }, footer: { borderTop: '1px solid #f0f0f0', paddingTop: 12 } }}>
@@ -264,8 +310,10 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
       {context && <>
         <Space wrap style={{ marginBottom: 16 }}>
           <Button onClick={() => openPdf(() => stamping.document(requestId)).catch(() => message.error('Unable to open signed PDF.'))}>Review signed PDF</Button>
-          {job && <Tag color={job.status === 'stamped' ? 'green' : 'blue'}>{jobLabel(job)}</Tag>}
+          {job && <Tag color={jobColor(job)}>{jobLabel(job)}</Tag>}
           {job?.instrument_reference && <Text>IRD reference: {job.instrument_reference}</Text>}
+          {job?.submitted_on && <Text>Submitted {showDate(job.submitted_on)}</Text>}
+          {job?.paid_on && <Text>Paid {showDate(job.paid_on)}</Text>}
           {job?.certificate_number && <Text>Certificate: {job.certificate_number}</Text>}
           {job?.amount_paid != null ? <Text>Paid: HK${Number(job.amount_paid).toFixed(2)}</Text>
             : job?.amount_due != null && <Text>IRD amount: HK${Number(job.amount_due).toFixed(2)}</Text>}
@@ -277,11 +325,13 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
           description={<Space size={[12, 0]} wrap>{missing.map(([name, text]) =>
             <Button type="link" size="small" key={name.join('.')} style={{ paddingInline: 0 }} onClick={() => focusField(name)}>{text}</Button>
           )}</Space>} style={{ marginBottom: 16 }} />}
-        {locked && <Alert type="info" showIcon
+        {locked && <Alert type={isUnpaidStamp(job) ? 'error' : 'info'} showIcon
           message={job.status === 'stamped' ? 'Stamping is complete and locked' : jobLabel(job)}
           description={job.status === 'stamped' ? 'You can view the recorded certificate and filing details.'
             : job.remote_queued ? 'The helper will open eTAX on TanePayments. Unclaimed requests expire after five minutes.'
-            : job.status === 'review_ready' ? 'Review the application at Sign & Submit on the PC that prepared it. After filing and payment in eTAX, record the certificate here.'
+            : isUnpaidStamp(job) ? 'Pay in eTAX, then record the payment here.'
+            : job.status === 'paid' ? 'Attach the IRD stamp certificate to complete this filing.'
+            : job.status === 'review_ready' ? 'Review and submit in eTAX on the PC that prepared it. Record the submission here once eTAX accepts it.'
             : job.status === 'preparing' ? 'The helper is filling and checking the application on the Windows PC.'
             : 'Check eTAX for a saved draft, submitted application or payment before preparing another attempt.'}
           style={{ marginBottom: 12 }} />}
@@ -369,5 +419,25 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
         </div>}
       </>}
     </Modal>
+    {recordStep && <Modal open title={recordStep.step === 'submission' ? 'Record eTAX submission' : 'Record stamp duty payment'}
+      okText={recordStep.step === 'submission' ? 'Save submission' : 'Confirm payment'}
+      confirmLoading={recording} onOk={() => recordForm.submit()} onCancel={() => !recording && setRecordStep(null)}>
+      {recordError && <Alert type="error" showIcon message={recordError} style={{ marginBottom: 12 }} />}
+      {recordStep.step === 'submission' ? <p>Enter the filing details after eTAX accepts the submission.</p> : <>
+        <p>Confirm only after paying this stamp duty in eTAX.</p>
+        <Descriptions size="small" column={1} style={{ marginBottom: 12 }}>
+          <Descriptions.Item label="IRD reference">{recordStep.job.instrument_reference}</Descriptions.Item>
+          <Descriptions.Item label="Submitted">{showDate(recordStep.job.submitted_on)}</Descriptions.Item>
+          <Descriptions.Item label="Stamp duty">{money.format(recordStep.job.amount_due)}</Descriptions.Item>
+        </Descriptions>
+      </>}
+      <Form form={recordForm} preserve={false} layout="vertical" onFinish={saveRecording}
+        initialValues={{ submitted_on: todayInHongKong(), paid_on: todayInHongKong(), instrument_reference: recordStep.job.instrument_reference }}>
+        {recordStep.step === 'submission' ? <>
+          <Form.Item name="submitted_on" label="Submitted on" rules={[{ required: true }]}><Input type="date" max={todayInHongKong()} /></Form.Item>
+          <Form.Item name="instrument_reference" label="IRD instrument reference" rules={[{ required: true, whitespace: true }]}><Input maxLength={64} /></Form.Item>
+        </> : <Form.Item name="paid_on" label="Paid on" rules={[{ required: true }]}><Input type="date" min={recordStep.job.submitted_on} max={todayInHongKong()} /></Form.Item>}
+      </Form>
+    </Modal>}
   </>;
 }

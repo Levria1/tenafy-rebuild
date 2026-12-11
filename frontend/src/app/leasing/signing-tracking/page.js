@@ -1,7 +1,7 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
-import { Button, Card, Col, DatePicker, Input, Modal, Row, Select, Space, Statistic, Table, Tag, Tooltip, Typography, message } from 'antd';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Alert, Button, Card, Col, DatePicker, Input, Modal, Row, Select, Space, Statistic, Table, Tag, Tooltip, Typography, message } from 'antd';
 import dayjs from 'dayjs';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -9,7 +9,7 @@ import MainLayout from '../../../components/Layout';
 import MobileCardList from '../../../components/mobile/MobileCardList';
 import useIsMobile from '../../../hooks/useIsMobile';
 import { leasing, signature, stamping } from '../../../lib/api';
-import StampingControl from '../../../components/StampingControl';
+import StampingControl, { isUnpaidStamp } from '../../../components/StampingControl';
 
 const { RangePicker } = DatePicker;
 const { Text, Title } = Typography;
@@ -79,7 +79,36 @@ export default function SigningTrackingPage() {
   const { isMobile } = useIsMobile();
   const [rows, setRows] = useState([]);
   const [stampJobs, setStampJobs] = useState({});
-  useEffect(() => { stamping.jobs().then(res => setStampJobs(Object.fromEntries((res.data.data || []).map(j => [String(j.request_id), j])))).catch(() => {}); }, []);
+  const [unpaidOnly, setUnpaidOnly] = useState(false);
+  const [stampListError, setStampListError] = useState(false);
+  const updateStampJob = useCallback(job => {
+    if (!job) return;
+    setStampJobs(previous => {
+      const current = previous[String(job.request_id)];
+      return Number(current?.version) > Number(job.version) ? previous : { ...previous, [String(job.request_id)]: job };
+    });
+  }, []);
+  useEffect(() => {
+    let active = true;
+    const refreshStampJobs = async () => {
+      try {
+        const { data } = await stamping.jobs();
+        if (!active) return;
+        setStampJobs(previous => {
+          const latest = { ...previous };
+          for (const job of data.data || []) {
+            const key = String(job.request_id);
+            if (!(Number(latest[key]?.version) > Number(job.version))) latest[key] = job;
+          }
+          return latest;
+        });
+        setStampListError(false);
+      } catch { if (active) setStampListError(true); }
+    };
+    refreshStampJobs();
+    window.addEventListener('focus', refreshStampJobs);
+    return () => { active = false; window.removeEventListener('focus', refreshStampJobs); };
+  }, []);
   const [loading, setLoading] = useState(true);
   const [range, setRange] = useState(null);
   const [statuses, setStatuses] = useState([]);
@@ -212,12 +241,17 @@ export default function SigningTrackingPage() {
       .some(value => String(value || '').toLowerCase().includes(needle));
   }), [rows, range, propertyName, source, search]);
 
-  const visible = useMemo(() => statuses.length
+  const signingMatches = useMemo(() => statuses.length
     ? withoutStatus.filter(row => statuses.includes(row.signed_status))
     : withoutStatus, [withoutStatus, statuses]);
+  const unpaidMatches = useMemo(() => signingMatches.filter(row => isUnpaidStamp(stampJobs[String(row.request_id)])), [signingMatches, stampJobs]);
+  const visible = unpaidOnly ? unpaidMatches : signingMatches;
   const counts = useMemo(() => Object.fromEntries(['unsigned', 'pending', 'expired', 'signed', 'ota']
     .map(status => [status, withoutStatus.filter(row => row.signed_status === status).length])), [withoutStatus]);
 
+  const stampControl = row => row.signed_status === 'signed' && row.request_id && !row.needs_completion
+    ? <StampingControl requestId={row.request_id} initialJob={stampJobs[String(row.request_id)]} onChange={updateStampJob} />
+    : '—';
   const columns = [
     { title: 'Lease Created', dataIndex: 'lease_created_at', width: 130, defaultSortOrder: 'descend',
       sorter: (a, b) => byText(a.lease_created_at, b.lease_created_at) || byText(a.period_start, b.period_start),
@@ -230,7 +264,7 @@ export default function SigningTrackingPage() {
     { title: 'Signed Status', key: 'signed', width: 330,
       sorter: (a, b) => STATUS_ORDER.indexOf(a.signed_status) - STATUS_ORDER.indexOf(b.signed_status),
       render: (_, row) => <Space size={8} wrap><SignedStatus row={row} />{statusAction(row)}</Space> },
-    { title: 'Stamp Status', key: 'stamp', width: 240, render: (_, row) => row.signed_status === 'signed' && row.request_id && !row.needs_completion ? <StampingControl requestId={row.request_id} initialJob={stampJobs[String(row.request_id)]} onChange={job => setStampJobs(prev => ({...prev, [String(row.request_id)]: job}))} /> : '—' },
+    { title: 'Stamp Status', key: 'stamp', width: 240, render: (_, row) => stampControl(row) },
     { title: 'Lease', key: 'lease', width: 110, fixed: 'right', sorter: (a, b) => byText(a.lease_no, b.lease_no), render: (_, row) => <Link href={`/leasing/${row.lease_id}/detail`}>{row.lease_no || 'Lease'} →</Link> },
   ];
 
@@ -252,6 +286,8 @@ export default function SigningTrackingPage() {
         <Select allowClear showSearch optionFilterProp="label" placeholder="Property" value={propertyName} onChange={setPropertyName} options={propertyOptions} style={{ width: isMobile ? '100%' : 180 }} />
         <Select allowClear showSearch optionFilterProp="label" placeholder="Source" value={source} onChange={setSource} options={sourceOptions} style={{ width: isMobile ? '100%' : 160 }} />
         <Input.Search allowClear placeholder="Tenant, unit or lease no." value={search} onChange={event => setSearch(event.target.value)} style={{ width: isMobile ? '100%' : 220 }} />
+        <Select aria-label="Stamp status" value={unpaidOnly ? 'unpaid' : 'all'} onChange={value => setUnpaidOnly(value === 'unpaid')}
+          options={[{ value: 'all', label: 'All stamp statuses' }, { value: 'unpaid', label: 'Submitted · unpaid' }]} style={{ width: isMobile ? '100%' : 180 }} />
       </div>
 
       <Row gutter={[12, 12]} style={{ marginBottom: 16 }}>
@@ -269,6 +305,10 @@ export default function SigningTrackingPage() {
         ))}
       </Row>
 
+      {stampListError && <Alert type="warning" showIcon message="Could not refresh stamp statuses. Reload the page to check for unpaid filings." style={{ marginBottom: 16 }} />}
+      {unpaidMatches.length > 0 && <Alert type="error" showIcon style={{ marginBottom: 16 }}
+        message={`${unpaidMatches.length} submitted ${unpaidMatches.length === 1 ? 'filing needs' : 'filings need'} payment`}
+        action={!unpaidOnly && <Button type="link" onClick={() => setUnpaidOnly(true)}>Show unpaid filings</Button>} />}
       {isMobile ? (
         <MobileCardList
           dataSource={visible}
@@ -281,6 +321,7 @@ export default function SigningTrackingPage() {
                 <Text strong>{row.tenant_name || 'Unnamed tenant'}</Text>
                 <Text type="secondary"><Building row={row} /></Text>
                 <Space size={8} wrap><SignedStatus row={row} />{statusAction(row)}</Space>
+                {row.signed_status === 'signed' && row.request_id && !row.needs_completion && stampControl(row)}
                 {row.lease_created_at && <Text type="secondary" style={{ fontSize: 12 }}>Lease created {dayjs(row.lease_created_at).format('D MMM YYYY')}</Text>}
                 <Text>{dayjs(row.period_start).format('D MMM YYYY')} – {row.period_end ? dayjs(row.period_end).format('D MMM YYYY') : 'Open ended'}</Text>
                 <Space><Text type="secondary">{row.source_missing ? 'Not set' : row.platform_name}</Text><Link href={`/leasing/${row.lease_id}/detail`}>{row.lease_no || 'Lease'} →</Link></Space>
