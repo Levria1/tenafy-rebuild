@@ -8,7 +8,7 @@ const { Text } = Typography;
 const labels = { ready: 'Ready', preparing: 'Preparing', review_ready: 'Review in eTAX', verification_required: 'Verification needed', submission_pending: 'Submitting — verify before retry', payment_pending: 'Awaiting payment', uncertain: 'Verify in IRD', failed: 'Preparation stopped', stamped: 'Stamped' };
 const running = ['preparing', 'review_ready', 'verification_required', 'submission_pending', 'payment_pending'];
 const mutable = job => !job || (!job.filing_recorded && !job.remote_queued && ['ready', 'failed'].includes(job.status));
-const jobLabel = job => job.remote_queued ? 'Queued on TaneStaff' : (labels[job.status] || job.status);
+const jobLabel = job => job.remote_queued ? 'Queued on TanePayments' : (labels[job.status] || job.status);
 const areas = { H: 'Hong Kong', K: 'Kowloon', N: 'New Territories' };
 const idTypes = { hkid: 'HKID', passport: 'Passport', business_registration: 'Business registration' };
 const money = new Intl.NumberFormat('en-HK', { style: 'currency', currency: 'HKD' });
@@ -136,7 +136,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
       setLoading(true);
       const res = await stamping.launch(requestId, { payload, confirmed_signed_details: true, remote });
       setJob(res.data.data.job); onChange?.(res.data.data.job); setLaunchUri(res.data.data.launch_uri || '');
-      if (remote) message.success('Queued for TaneStaff.');
+      if (remote) message.success('Queued for TanePayments.');
       else window.location.href = res.data.data.launch_uri;
     } catch (e) {
       if (e.errorFields?.length) focusField(e.errorFields[0].name);
@@ -231,9 +231,9 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
         {!locked && <div>
           <div aria-live="polite"><Text type="secondary">{missing.length
             ? `Complete ${missing.length} required ${missing.length === 1 ? 'field' : 'fields'} to continue.`
-            : !confirmed ? 'Confirm the agreement to continue.' : workstationConfigured && !workstation.available ? 'TaneStaff is offline or busy.' : 'Ready to prepare.'}</Text></div>
+            : !confirmed ? 'Confirm the agreement to continue.' : workstationConfigured && !workstation.available ? 'TanePayments is offline or busy.' : 'Ready to prepare.'}</Text></div>
           <Text type="secondary" style={{ fontSize: 12 }}>
-            {workstationConfigured && (workstation.available ? <Text type="success" style={{ fontSize: 'inherit' }}>TaneStaff is available. </Text> : null)}
+            {workstationConfigured && (workstation.available ? <Text type="success" style={{ fontSize: 'inherit' }}>TanePayments is available. </Text> : null)}
             The helper stops at Sign &amp; Submit.
           </Text>
         </div>}
@@ -241,7 +241,7 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
           {optionMenu}
           {!locked && <Button type="primary" loading={loading} disabled={!canPrepare || (workstationConfigured && !workstation.available)}
             onClick={() => launch(workstationConfigured)}>
-            {workstationConfigured ? 'Prepare on TaneStaff' : 'Prepare on this Windows PC'}
+            {workstationConfigured ? 'Prepare on TanePayments' : 'Prepare on this Windows PC'}
           </Button>}
           {locked && job?.status === 'uncertain' && job.can_retry_without_filing
             && <Button onClick={confirmNoFiling}>Confirm no filing and retry</Button>}
@@ -280,8 +280,8 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
         {locked && <Alert type="info" showIcon
           message={job.status === 'stamped' ? 'Stamping is complete and locked' : jobLabel(job)}
           description={job.status === 'stamped' ? 'You can view the recorded certificate and filing details.'
-            : job.remote_queued ? 'The helper will open eTAX on TaneStaff. Unclaimed requests expire after five minutes.'
-            : job.status === 'review_ready' ? 'Review the application at Sign & Submit on TaneStaff. After filing and payment in eTAX, record the certificate here.'
+            : job.remote_queued ? 'The helper will open eTAX on TanePayments. Unclaimed requests expire after five minutes.'
+            : job.status === 'review_ready' ? 'Review the application at Sign & Submit on the PC that prepared it. After filing and payment in eTAX, record the certificate here.'
             : job.status === 'preparing' ? 'The helper is filling and checking the application on the Windows PC.'
             : 'Check eTAX for a saved draft, submitted application or payment before preparing another attempt.'}
           style={{ marginBottom: 12 }} />}

@@ -172,7 +172,7 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
   router.post('/requests/:id/launch', staffLimited, auth, edit, handle(async (req, res) => {
     if (req.body.confirmed_signed_details !== true) throw new workflow.StampingError('Confirm these details against the signed agreement.');
     const remote = req.body.remote === true;
-    if (remote && !workstation(req.user.orgId).available) throw new workflow.StampingError('TaneStaff is offline or busy. Wait for the workstation to become available.', 409);
+    if (remote && !workstation(req.user.orgId).available) throw new workflow.StampingError('TanePayments is offline or busy. Wait for the workstation to become available.', 409);
     const ctx = await context(req.pool, req.user.orgId, req.params.id);
     const payload = workflow.reviewedPayload(workflow.buildWorkstationPayload(ctx), req.body.payload);
     const errors = workflow.validateWorkstationPayload(payload);
