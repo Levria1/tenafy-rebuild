@@ -57,7 +57,7 @@ async function prepare(pool, { orgId, requestId, signedFileId, userId, sourceHas
     const job = await get(conn, orgId, found.id, true);
     if (!['ready', 'failed'].includes(job.status) || hasFilingRecord(job)) throw new StampingError('This contract already has a stamping attempt. Check its application/reference before starting another.', 409);
     if (job.status === 'ready' && job.ticket_hash == null && Number(job.ticket_valid) === 1) {
-      throw new StampingError('This contract is already queued on TaneStaff.', 409);
+      throw new StampingError('This contract is already queued on TanePayments.', 409);
     }
     const ticket = remote ? null : makeTicket(String(job.id));
     const result = await update(conn, job, { status: 'ready', signed_file_id: signedFileId, source_hash: sourceHash, payload_hash: hash(payload),
