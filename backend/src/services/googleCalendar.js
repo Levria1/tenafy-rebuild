@@ -181,4 +181,117 @@ async function getFreeBusy({ calendarId, timeMin, timeMax }) {
   }
 }
 
-module.exports = { createViewingEvent, updateViewingEvent, deleteViewingEvent, getFreeBusy };
+function isGoogleCalendarConfigured() {
+  return Boolean(config.googleServiceAccountKey && String(config.googleServiceAccountKey).trim());
+}
+
+function addOneCalendarDay(dateStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || '').trim().slice(0, 10));
+  if (!m) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + 1));
+  return d.toISOString().slice(0, 10);
+}
+
+function buildCheckoutEvent({
+  propertyName,
+  unitName,
+  eventDate,
+  leaseEnd,
+  checkoutDate,
+  nextCheckin,
+  tenantName,
+  nextTenantName,
+  oldCode,
+  newCode,
+  notes,
+  assignedName,
+  location,
+  scheduleUrl,
+}) {
+  const startDay = String(eventDate || checkoutDate || leaseEnd || '').trim().slice(0, 10);
+  const endDay = addOneCalendarDay(startDay);
+  if (!endDay) return null;
+
+  const titleUnit = [propertyName, unitName].filter(Boolean).join(' ');
+  const summary = tenantName
+    ? `Checkout: ${titleUnit} (${tenantName})`
+    : `Checkout: ${titleUnit}`;
+
+  const description = [
+    tenantName ? `Tenant:        ${tenantName}` : null,
+    leaseEnd ? `Lease End:     ${String(leaseEnd).slice(0, 10)}` : null,
+    checkoutDate ? `Check Out:     ${String(checkoutDate).slice(0, 10)}` : null,
+    nextCheckin
+      ? `Next Check-In: ${String(nextCheckin).slice(0, 10)}${nextTenantName ? ` (${nextTenantName})` : ''}`
+      : null,
+    oldCode ? `\nOld Code:\n${oldCode}` : null,
+    newCode ? `\nNew Code:\n${newCode}` : null,
+    notes ? `\nNotes:\n${notes}` : null,
+    assignedName ? `\nAssigned To: ${assignedName}` : null,
+    scheduleUrl ? `\nOpen in Tenafy: ${scheduleUrl}` : null,
+  ].filter(Boolean).join('\n');
+
+  return {
+    summary,
+    ...(location ? { location } : {}),
+    description,
+    start: { date: startDay },
+    end: { date: endDay },
+    // Transparent all-day event so checkout reminders never block viewing slots.
+    transparency: 'transparent',
+  };
+}
+
+async function createCheckoutEvent({ calendarId, checkout }) {
+  const cal = getClient();
+  if (!cal || !calendarId) return null;
+  const event = buildCheckoutEvent(checkout);
+  if (!event) return null;
+  try {
+    const res = await cal.events.insert({
+      calendarId,
+      resource: event,
+      sendUpdates: 'none',
+    });
+    return res.data.id || null;
+  } catch (err) {
+    console.error('[googleCalendar] createCheckoutEvent failed:', err.message);
+    return null;
+  }
+}
+
+async function updateCheckoutEvent({ calendarId, gcalEventId, checkout }) {
+  const cal = getClient();
+  if (!cal || !calendarId || !gcalEventId) return false;
+  const event = buildCheckoutEvent(checkout);
+  if (!event) return false;
+  try {
+    await cal.events.patch({
+      calendarId,
+      eventId: gcalEventId,
+      resource: event,
+      sendUpdates: 'none',
+    });
+    return true;
+  } catch (err) {
+    if ([404, 410].includes(err.code) || [404, 410].includes(err.status)) return false;
+    console.error('[googleCalendar] updateCheckoutEvent failed:', err.message);
+    return false;
+  }
+}
+
+async function deleteCheckoutEvent({ calendarId, gcalEventId }) {
+  return deleteViewingEvent({ calendarId, gcalEventId });
+}
+
+module.exports = {
+  createViewingEvent,
+  updateViewingEvent,
+  deleteViewingEvent,
+  getFreeBusy,
+  isGoogleCalendarConfigured,
+  buildCheckoutEvent,
+  createCheckoutEvent,
+  updateCheckoutEvent,
+  deleteCheckoutEvent,
+};

@@ -1,6 +1,12 @@
 const express = require('express');
 const router = express.Router();
 const { authenticate } = require('../middleware/auth');
+const {
+  isGoogleCalendarConfigured,
+  createCheckoutEvent,
+  updateCheckoutEvent,
+  deleteCheckoutEvent,
+} = require('../services/googleCalendar');
 const { orgToday } = require('../utils/orgTime');
 
 const genId = () => (BigInt(Date.now()) * BigInt(1000000) + BigInt(Math.floor(Math.random() * 1000000))).toString();
@@ -538,6 +544,86 @@ router.post('/schedule/generate', authenticate, async (req, res) => {
 
 // ─── CHECKOUT NOTES ──────────────────────────────────────────────────────────
 
+async function syncCheckoutNoteToCalendar(pool, { noteId, orgId, prevEventId, prevCalendarId, scheduleUrl }) {
+  const [rows] = await pool.execute(
+    `SELECT cn.id, cn.lease_id, cn.old_code, cn.new_code, cn.assigned_user_id, cn.notes,
+            cn.gcal_event_id, cn.gcal_calendar_id,
+            l.end_date AS lease_end, l.unit_information AS lease_old_code,
+            p.display_name AS property_name, p.street_address, p.city, p.state,
+            u.name AS unit_name,
+            t.first_name, t.last_name,
+            nl.start_date AS next_checkin, nl.unit_information AS lease_new_code,
+            nt.first_name AS next_first, nt.last_name AS next_last,
+            usr.first_name AS user_first, usr.last_name AS user_last, usr.google_calendar_id AS target_calendar_id,
+            cc.cleaning_date AS checkout_date
+     FROM checkout_notes cn
+     JOIN leasing l ON cn.lease_id = l.id
+     JOIN unit u ON cn.unit_id = u.id
+     JOIN property p ON cn.property_id = p.id
+     LEFT JOIN tenant t ON l.tenant_id = t.id
+     LEFT JOIN leasing nl ON nl.unit_id = l.unit_id AND nl.deleted_at IS NULL
+       AND nl.start_date = (SELECT MIN(nl2.start_date) FROM leasing nl2 WHERE nl2.unit_id = l.unit_id AND nl2.start_date > l.end_date AND nl2.deleted_at IS NULL)
+     LEFT JOIN tenant nt ON nl.tenant_id = nt.id
+     LEFT JOIN user usr ON cn.assigned_user_id = usr.id
+     LEFT JOIN checkout_cleaning cc ON cc.lease_id = l.id AND cc.org_id = cn.org_id
+     WHERE cn.id = ? AND cn.org_id = ?
+     LIMIT 1`,
+    [noteId, orgId]
+  );
+  if (!rows.length) return { synced: false, status: 'not_found' };
+  const row = rows[0];
+  const oldEventId = prevEventId !== undefined ? prevEventId : row.gcal_event_id;
+  const oldCalendarId = prevCalendarId !== undefined ? prevCalendarId : row.gcal_calendar_id;
+  const targetCalendarId = row.assigned_user_id && row.target_calendar_id ? String(row.target_calendar_id).trim() : null;
+
+  if (!isGoogleCalendarConfigured()) {
+    return { synced: Boolean(row.gcal_event_id), status: 'service_account_not_configured' };
+  }
+
+  // If unassigned or reassigned to a different calendar, remove the old event first.
+  if (oldEventId && oldCalendarId && oldCalendarId !== targetCalendarId) {
+    await deleteCheckoutEvent({ calendarId: oldCalendarId, gcalEventId: oldEventId });
+    await pool.execute(
+      'UPDATE checkout_notes SET gcal_event_id = NULL, gcal_calendar_id = NULL WHERE id = ? AND org_id = ?',
+      [noteId, orgId]
+    );
+  }
+
+  if (!targetCalendarId) {
+    return { synced: false, status: row.assigned_user_id ? 'user_has_no_calendar' : 'unassigned' };
+  }
+
+  const checkout = {
+    propertyName: row.property_name,
+    unitName: row.unit_name,
+    eventDate: row.checkout_date || row.lease_end,
+    leaseEnd: row.lease_end,
+    checkoutDate: row.checkout_date,
+    nextCheckin: row.next_checkin,
+    tenantName: [row.first_name, row.last_name].filter(Boolean).join(' ') || null,
+    nextTenantName: [row.next_first, row.next_last].filter(Boolean).join(' ') || null,
+    oldCode: row.old_code ?? row.lease_old_code ?? null,
+    newCode: row.new_code ?? row.lease_new_code ?? null,
+    notes: row.notes || null,
+    assignedName: [row.user_first, row.user_last].filter(Boolean).join(' ') || null,
+    location: [row.street_address, row.city, row.state].filter(Boolean).join(', '),
+    scheduleUrl,
+  };
+
+  if (oldEventId && oldCalendarId === targetCalendarId) {
+    const patched = await updateCheckoutEvent({ calendarId: targetCalendarId, gcalEventId: oldEventId, checkout });
+    if (patched) return { synced: true, status: 'updated' };
+  }
+
+  const newEventId = await createCheckoutEvent({ calendarId: targetCalendarId, checkout });
+  if (!newEventId) return { synced: false, status: 'failed' };
+  await pool.execute(
+    'UPDATE checkout_notes SET gcal_event_id = ?, gcal_calendar_id = ? WHERE id = ? AND org_id = ?',
+    [newEventId, targetCalendarId, noteId, orgId]
+  );
+  return { synced: true, status: 'created' };
+}
+
 // GET /api/cleaning/checkout-notes?week_of=YYYY-MM-DD
 router.get('/checkout-notes', authenticate, async (req, res) => {
   try {
@@ -555,10 +641,11 @@ router.get('/checkout-notes', authenticate, async (req, res) => {
               l.unit_information AS lease_old_code,
               u.property_id, p.display_name AS property_name, u.name AS unit_name,
               t.first_name, t.last_name,
-              nl.start_date AS next_checkin, nl.unit_information AS lease_new_code,
+              nl.id AS next_lease_id, nl.start_date AS next_checkin, nl.unit_information AS lease_new_code,
               nt.first_name AS next_first, nt.last_name AS next_last,
               cn.id AS cn_id, cn.old_code, cn.new_code, cn.assigned_user_id, cn.notes,
-              usr.first_name AS user_first, usr.last_name AS user_last,
+              cn.gcal_event_id, cn.gcal_calendar_id,
+              usr.first_name AS user_first, usr.last_name AS user_last, usr.google_calendar_id AS user_google_calendar_id,
               cc.cleaning_date AS checkout_date
        FROM leasing l
        JOIN unit u ON l.unit_id = u.id
@@ -571,7 +658,7 @@ router.get('/checkout-notes', authenticate, async (req, res) => {
        LEFT JOIN user usr ON cn.assigned_user_id = usr.id
        LEFT JOIN checkout_cleaning cc ON cc.lease_id = l.id AND cc.org_id = ?
        WHERE l.end_date >= ? AND l.end_date <= ? AND l.deleted_at IS NULL
-       ORDER BY p.display_name, u.name, l.end_date`,
+       ORDER BY COALESCE(cc.cleaning_date, l.end_date) ASC, p.display_name ASC, u.name ASC`,
       [orgId, orgId, orgId, weekStart, weekEnd]
     );
 
@@ -589,12 +676,16 @@ router.get('/checkout-notes', authenticate, async (req, res) => {
       r.new_code = r.lease_new_code || null;
     }
 
+    const gcalConfigured = isGoogleCalendarConfigured();
     const data = rows.map(r => ({
       id: r.cn_id,
       lease_id: r.lease_id,
+      next_lease_id: r.next_lease_id || null,
       property_id: r.property_id,
       property_name: r.property_name,
       unit_name: r.unit_name,
+      tenant_name: [r.first_name, r.last_name].filter(Boolean).join(' ') || null,
+      next_tenant_name: [r.next_first, r.next_last].filter(Boolean).join(' ') || null,
       lease_end: r.lease_end,
       checkout_date: r.checkout_date || null,
       next_checkin: r.next_checkin || null,
@@ -602,6 +693,9 @@ router.get('/checkout-notes', authenticate, async (req, res) => {
       new_code: r.new_code ?? r.lease_new_code ?? null,
       assigned_user_id: r.assigned_user_id || null,
       assigned_user_name: [r.user_first, r.user_last].filter(Boolean).join(' ') || null,
+      assigned_has_calendar: Boolean(r.user_google_calendar_id),
+      gcal_synced: Boolean(r.gcal_event_id),
+      gcal_configured: gcalConfigured,
       notes: r.notes || null,
     }));
 
@@ -627,13 +721,36 @@ router.put('/checkout-notes/:id', authenticate, async (req, res) => {
 
     if (updates.length === 0) return res.json({ code: 200, message: 'Nothing to update' });
 
+    const [prevRows] = await req.pool.execute(
+      'SELECT gcal_event_id, gcal_calendar_id FROM checkout_notes WHERE id = ? AND org_id = ? LIMIT 1',
+      [id, orgId]
+    );
+    const prev = prevRows[0] || {};
+
     updates.push('updated_at = NOW()');
     params.push(id, orgId);
     await req.pool.execute(
       `UPDATE checkout_notes SET ${updates.join(', ')} WHERE id = ? AND org_id = ?`,
       params
     );
-    res.json({ code: 200, message: 'Checkout notes updated' });
+
+    const baseUrl = (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+    const calResult = await syncCheckoutNoteToCalendar(req.pool, {
+      noteId: id,
+      orgId,
+      prevEventId: prev.gcal_event_id || null,
+      prevCalendarId: prev.gcal_calendar_id || null,
+      scheduleUrl: `${baseUrl}/checkout-schedule`,
+    }).catch(err => {
+      console.error('Checkout notes calendar sync error:', err.message);
+      return { synced: false, status: 'error' };
+    });
+
+    res.json({
+      code: 200,
+      message: 'Checkout notes updated',
+      data: { gcal_synced: calResult.synced, calendar_status: calResult.status },
+    });
   } catch (error) {
     console.error('Update checkout notes error:', error);
     res.status(500).json({ code: 500, message: 'Failed to update checkout notes' });

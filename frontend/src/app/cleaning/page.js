@@ -1,9 +1,11 @@
 'use client';
 
 import { Suspense, useEffect, useState, useCallback } from 'react';
+import { useSearchParams, useRouter } from 'next/navigation';
 import { Tabs, Table, Button, Select, DatePicker, Tag, Space, Input, Modal, Form, message, Popconfirm, Card, Typography } from 'antd';
 import { SaveOutlined, PlusOutlined, DeleteOutlined, ThunderboltOutlined, EditOutlined, FilterOutlined } from '@ant-design/icons';
 import MainLayout from '../../components/Layout';
+import CheckoutScheduleView from '../../components/CheckoutScheduleView';
 import { cleaning, user } from '../../lib/api';
 import useIsMobile from '../../hooks/useIsMobile';
 import MobileCardList from '../../components/mobile/MobileCardList';
@@ -20,13 +22,36 @@ export default function CleaningPageWrapper() {
   return <Suspense fallback={<div />}><CleaningPage /></Suspense>;
 }
 
+const TAB_ALIASES = {
+  weekly: 'weekly',
+  checkout: 'checkout',
+  checkoutNotes: 'checkoutNotes',
+  'checkout-schedule': 'checkoutNotes',
+  schedule: 'schedule',
+  settings: 'settings',
+};
+
 function CleaningPage() {
-  const [activeTab, setActiveTab] = useState('weekly');
+  const searchParams = useSearchParams();
+  const router = useRouter();
+  const requestedTab = TAB_ALIASES[searchParams.get('tab') || ''] || 'weekly';
+  const [activeTab, setActiveTab] = useState(requestedTab);
+
+  useEffect(() => {
+    const next = TAB_ALIASES[searchParams.get('tab') || ''];
+    if (next && next !== activeTab) setActiveTab(next);
+  }, [searchParams, activeTab]);
+
+  const handleTabChange = (key) => {
+    setActiveTab(key);
+    const slug = key === 'checkoutNotes' ? 'checkout-schedule' : key;
+    router.replace(slug === 'weekly' ? '/cleaning' : `/cleaning?tab=${slug}`, { scroll: false });
+  };
 
   const items = [
     { key: 'weekly', label: 'Weekly Cleaning', children: <WeeklyCleaningTab /> },
     { key: 'checkout', label: 'Checkout Cleaning', children: <CheckoutCleaningTab /> },
-    { key: 'checkoutNotes', label: 'Checkout Schedule', children: <CheckoutNotesTab /> },
+    { key: 'checkoutNotes', label: 'Checkout Schedule', children: <CheckoutScheduleView /> },
     { key: 'schedule', label: 'Weekly Schedule', children: <WeeklyScheduleTab /> },
     { key: 'settings', label: 'Settings', children: <CleanerSettingsTab /> },
   ];
@@ -36,7 +61,7 @@ function CleaningPage() {
       <div style={{ marginBottom: 16 }}>
         <Title level={4} style={{ margin: 0 }}>Cleaning</Title>
       </div>
-      <Tabs activeKey={activeTab} onChange={setActiveTab} items={items} />
+      <Tabs activeKey={activeTab} onChange={handleTabChange} items={items} />
     </MainLayout>
   );
 }
