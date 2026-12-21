@@ -594,6 +594,7 @@ async function syncCheckoutNoteToCalendar(pool, { noteId, orgId, prevEventId, pr
   }
 
   const checkout = {
+    leaseId: row.lease_id,
     propertyName: row.property_name,
     unitName: row.unit_name,
     eventDate: row.checkout_date || row.lease_end,

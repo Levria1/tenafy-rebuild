@@ -31,11 +31,10 @@ function effectiveDate(record) {
 function buildGoogleCalendarQuickUrl(record) {
   const dateStr = effectiveDate(record);
   if (!dateStr) return null;
-  const start = dayjs(dateStr).format('YYYYMMDD');
-  const end = dayjs(dateStr).add(1, 'day').format('YYYYMMDD');
+  const day = dayjs(dateStr).format('YYYYMMDD');
   const title = record.tenant_name
-    ? `Checkout: ${record.property_name} ${record.unit_name} (${record.tenant_name})`
-    : `Checkout: ${record.property_name} ${record.unit_name}`;
+    ? `${record.property_name} ${record.unit_name} — Checkout (${record.tenant_name})`
+    : `${record.property_name} ${record.unit_name} — Checkout`;
   const details = [
     record.tenant_name ? `Tenant: ${record.tenant_name}` : null,
     record.lease_end ? `Lease End: ${dayjs(record.lease_end).format('MMM D, YYYY')}` : null,
@@ -50,7 +49,8 @@ function buildGoogleCalendarQuickUrl(record) {
   const params = new URLSearchParams({
     action: 'TEMPLATE',
     text: title,
-    dates: `${start}/${end}`,
+    dates: `${day}T090000/${day}T093000`,
+    ctz: 'Asia/Hong_Kong',
     details,
   });
   return `https://calendar.google.com/calendar/render?${params.toString()}`;

@@ -185,14 +185,39 @@ function isGoogleCalendarConfigured() {
   return Boolean(config.googleServiceAccountKey && String(config.googleServiceAccountKey).trim());
 }
 
-function addOneCalendarDay(dateStr) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || '').trim().slice(0, 10));
-  if (!m) return null;
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + 1));
-  return d.toISOString().slice(0, 10);
+function normalizeKey(value) {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+const PROPERTY_ABBREVS = [
+  ['fuk lo tsun', 'flt'],
+  ['new praya', 'nph'],
+  ['poplar', 'poplar'],
+  ['gilman', 'gilman'],
+  ['mercer', 'mercer'],
+  ['hollywood', 'hollywood'],
+  ['jervois', 'jervois'],
+  ['hillier', 'hillier'],
+  ['po thai', 'po thai'],
+];
+
+function unitAliases(propertyName, unitName) {
+  const prop = normalizeKey(propertyName);
+  const unit = normalizeKey(unitName);
+  if (!unit) return [];
+  const aliases = new Set();
+  if (prop) aliases.add(`${prop} ${unit}`);
+  for (const [full, short] of PROPERTY_ABBREVS) {
+    if (prop.includes(full) || prop === short) {
+      aliases.add(`${full} ${unit}`);
+      aliases.add(`${short} ${unit}`);
+    }
+  }
+  return [...aliases];
 }
 
 function buildCheckoutEvent({
+  leaseId,
   propertyName,
   unitName,
   eventDate,
@@ -209,13 +234,12 @@ function buildCheckoutEvent({
   scheduleUrl,
 }) {
   const startDay = String(eventDate || checkoutDate || leaseEnd || '').trim().slice(0, 10);
-  const endDay = addOneCalendarDay(startDay);
-  if (!endDay) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDay)) return null;
 
   const titleUnit = [propertyName, unitName].filter(Boolean).join(' ');
   const summary = tenantName
-    ? `Checkout: ${titleUnit} (${tenantName})`
-    : `Checkout: ${titleUnit}`;
+    ? `${titleUnit} — Checkout (${tenantName})`
+    : `${titleUnit} — Checkout`;
 
   const description = [
     tenantName ? `Tenant:        ${tenantName}` : null,
@@ -231,15 +255,72 @@ function buildCheckoutEvent({
     scheduleUrl ? `\nOpen in Tenafy: ${scheduleUrl}` : null,
   ].filter(Boolean).join('\n');
 
+  const priv = {
+    tenafyType: 'checkout',
+    tenafyDate: startDay,
+    ...(leaseId ? { tenafyLeaseId: String(leaseId) } : {}),
+    ...(tenantName ? { tenafyTenantKey: normalizeKey(tenantName) } : {}),
+    ...(titleUnit ? { tenafyUnitKey: normalizeKey(titleUnit) } : {}),
+  };
+
   return {
     summary,
     ...(location ? { location } : {}),
     description,
-    start: { date: startDay },
-    end: { date: endDay },
-    // Transparent all-day event so checkout reminders never block viewing slots.
+    // Default checkout time: 9:00 AM - 9:30 AM HKT (transparent so viewing slots stay free).
+    start: { dateTime: `${startDay}T09:00:00+08:00`, timeZone: 'Asia/Hong_Kong' },
+    end: { dateTime: `${startDay}T09:30:00+08:00`, timeZone: 'Asia/Hong_Kong' },
     transparency: 'transparent',
+    extendedProperties: { private: priv },
   };
+}
+
+function isDuplicateCheckoutEvent(existing, checkout) {
+  if (!existing || existing.status === 'cancelled') return false;
+  const priv = existing.extendedProperties?.private || {};
+  const summaryNorm = normalizeKey(existing.summary);
+  const descNorm = normalizeKey(existing.description);
+  const isCheckout = priv.tenafyType === 'checkout' || /\bcheckout\b/.test(summaryNorm);
+  if (!isCheckout) return false;
+
+  if (checkout.leaseId && priv.tenafyLeaseId && String(priv.tenafyLeaseId) === String(checkout.leaseId)) {
+    return true;
+  }
+
+  const tenantKey = normalizeKey(checkout.tenantName);
+  if (tenantKey && tenantKey.length >= 3) {
+    if (priv.tenafyTenantKey && priv.tenafyTenantKey === tenantKey) return true;
+    if (summaryNorm.includes(tenantKey) || descNorm.includes(`tenant ${tenantKey}`)) return true;
+  }
+
+  const aliases = unitAliases(checkout.propertyName, checkout.unitName);
+  if (aliases.length && aliases.some(alias => summaryNorm.includes(alias))) {
+    // Only treat same-unit checkout as duplicate if existing event has no conflicting different tenant name
+    if (!priv.tenafyTenantKey || !tenantKey || priv.tenafyTenantKey === tenantKey) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function findExistingCheckoutEvent({ calendarId, checkout }) {
+  const cal = getClient();
+  const startDay = String(checkout.eventDate || checkout.checkoutDate || checkout.leaseEnd || '').trim().slice(0, 10);
+  if (!cal || !calendarId || !/^\d{4}-\d{2}-\d{2}$/.test(startDay)) return null;
+  try {
+    const res = await cal.events.list({
+      calendarId,
+      timeMin: `${startDay}T00:00:00+08:00`,
+      timeMax: `${startDay}T23:59:59+08:00`,
+      singleEvents: true,
+      maxResults: 50,
+    });
+    const match = (res.data.items || []).find(item => isDuplicateCheckoutEvent(item, checkout));
+    return match ? match.id : null;
+  } catch (err) {
+    console.error('[googleCalendar] findExistingCheckoutEvent failed:', err.message);
+    return null;
+  }
 }
 
 async function createCheckoutEvent({ calendarId, checkout }) {
@@ -248,6 +329,12 @@ async function createCheckoutEvent({ calendarId, checkout }) {
   const event = buildCheckoutEvent(checkout);
   if (!event) return null;
   try {
+    // Rule: Multiple checkouts at 9:00 AM are allowed, but never duplicate the same person/checkout.
+    const existingId = await findExistingCheckoutEvent({ calendarId, checkout });
+    if (existingId) {
+      const patched = await updateCheckoutEvent({ calendarId, gcalEventId: existingId, checkout });
+      if (patched) return existingId;
+    }
     const res = await cal.events.insert({
       calendarId,
       resource: event,
@@ -291,6 +378,7 @@ module.exports = {
   getFreeBusy,
   isGoogleCalendarConfigured,
   buildCheckoutEvent,
+  isDuplicateCheckoutEvent,
   createCheckoutEvent,
   updateCheckoutEvent,
   deleteCheckoutEvent,
