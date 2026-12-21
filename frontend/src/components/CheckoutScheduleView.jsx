@@ -401,6 +401,7 @@ export default function CheckoutScheduleView() {
       title: 'Assigned To',
       dataIndex: 'assigned_user_id',
       width: 175,
+      onCell: () => ({ style: { verticalAlign: 'top' } }),
       render: (val, record) => {
         const gcalUrl = buildGoogleCalendarQuickUrl(record);
         return (
@@ -441,6 +442,7 @@ export default function CheckoutScheduleView() {
       title: 'Notes (auto-saves)',
       dataIndex: 'notes',
       width: 240,
+      onCell: () => ({ style: { verticalAlign: 'top' } }),
       render: (val, record) => (
         <div>
           <Input.TextArea
