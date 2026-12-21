@@ -8,6 +8,7 @@ const {
   deleteCheckoutEvent,
 } = require('../services/googleCalendar');
 const { orgToday } = require('../utils/orgTime');
+const { resolveEffectiveCheckoutDate } = require('../utils/checkoutDate');
 
 const genId = () => (BigInt(Date.now()) * BigInt(1000000) + BigInt(Math.floor(Math.random() * 1000000))).toString();
 
@@ -343,25 +344,28 @@ router.get('/checkout', authenticate, async (req, res) => {
     }
 
     // Normalize output
-    const data = rows.map(r => ({
-      id: r.checkout_id,
-      lease_id: r.lease_id,
-      tenant_id: r.tenant_id,
-      property_id: r.property_id,
-      unit_id: r.unit_id,
-      property_name: r.property_name,
-      unit_name: r.unit_name,
-      first_name: r.first_name,
-      last_name: r.last_name,
-      lease_end_date: r.lease_end_date,
-      cleaning_date: r.cleaning_date || r.lease_end_date,
-      cleaner_id: r.cleaner_id,
-      cleaner_name: r.cleaner_name,
-      status: r.checkout_status ?? 0,
-      notes: r.notes,
-      next_lease_start: r.next_lease_start || null,
-      next_tenant_name: [r.next_tenant_first, r.next_tenant_last].filter(Boolean).join(' ') || null,
-    }));
+    const data = rows.map(r => {
+      const resolved = resolveEffectiveCheckoutDate(r.lease_end_date, r.cleaning_date);
+      return {
+        id: r.checkout_id,
+        lease_id: r.lease_id,
+        tenant_id: r.tenant_id,
+        property_id: r.property_id,
+        unit_id: r.unit_id,
+        property_name: r.property_name,
+        unit_name: r.unit_name,
+        first_name: r.first_name,
+        last_name: r.last_name,
+        lease_end_date: r.lease_end_date,
+        cleaning_date: resolved.effectiveDate || r.lease_end_date,
+        cleaner_id: r.cleaner_id,
+        cleaner_name: r.cleaner_name,
+        status: r.checkout_status ?? 0,
+        notes: r.notes,
+        next_lease_start: r.next_lease_start || null,
+        next_tenant_name: [r.next_tenant_first, r.next_tenant_last].filter(Boolean).join(' ') || null,
+      };
+    });
 
     res.json({ code: 200, data });
   } catch (error) {
@@ -593,13 +597,14 @@ async function syncCheckoutNoteToCalendar(pool, { noteId, orgId, prevEventId, pr
     return { synced: false, status: row.assigned_user_id ? 'user_has_no_calendar' : 'unassigned' };
   }
 
+  const resolvedDate = resolveEffectiveCheckoutDate(row.lease_end, row.checkout_date);
   const checkout = {
     leaseId: row.lease_id,
     propertyName: row.property_name,
     unitName: row.unit_name,
-    eventDate: row.checkout_date || row.lease_end,
+    eventDate: resolvedDate.effectiveDate || row.lease_end,
     leaseEnd: row.lease_end,
-    checkoutDate: row.checkout_date,
+    checkoutDate: resolvedDate.checkoutDate,
     nextCheckin: row.next_checkin,
     tenantName: [row.first_name, row.last_name].filter(Boolean).join(' ') || null,
     nextTenantName: [row.next_first, row.next_last].filter(Boolean).join(' ') || null,
@@ -678,27 +683,39 @@ router.get('/checkout-notes', authenticate, async (req, res) => {
     }
 
     const gcalConfigured = isGoogleCalendarConfigured();
-    const data = rows.map(r => ({
-      id: r.cn_id,
-      lease_id: r.lease_id,
-      next_lease_id: r.next_lease_id || null,
-      property_id: r.property_id,
-      property_name: r.property_name,
-      unit_name: r.unit_name,
-      tenant_name: [r.first_name, r.last_name].filter(Boolean).join(' ') || null,
-      next_tenant_name: [r.next_first, r.next_last].filter(Boolean).join(' ') || null,
-      lease_end: r.lease_end,
-      checkout_date: r.checkout_date || null,
-      next_checkin: r.next_checkin || null,
-      old_code: r.old_code ?? r.lease_old_code ?? null,
-      new_code: r.new_code ?? r.lease_new_code ?? null,
-      assigned_user_id: r.assigned_user_id || null,
-      assigned_user_name: [r.user_first, r.user_last].filter(Boolean).join(' ') || null,
-      assigned_has_calendar: Boolean(r.user_google_calendar_id),
-      gcal_synced: Boolean(r.gcal_event_id),
-      gcal_configured: gcalConfigured,
-      notes: r.notes || null,
-    }));
+    const data = rows.map(r => {
+      const resolvedDate = resolveEffectiveCheckoutDate(r.lease_end, r.checkout_date);
+      return {
+        id: r.cn_id,
+        lease_id: r.lease_id,
+        next_lease_id: r.next_lease_id || null,
+        property_id: r.property_id,
+        property_name: r.property_name,
+        unit_name: r.unit_name,
+        tenant_name: [r.first_name, r.last_name].filter(Boolean).join(' ') || null,
+        next_tenant_name: [r.next_first, r.next_last].filter(Boolean).join(' ') || null,
+        lease_end: r.lease_end,
+        checkout_date: resolvedDate.checkoutDate,
+        effective_checkout_date: resolvedDate.effectiveDate,
+        next_checkin: r.next_checkin || null,
+        old_code: r.old_code ?? r.lease_old_code ?? null,
+        new_code: r.new_code ?? r.lease_new_code ?? null,
+        assigned_user_id: r.assigned_user_id || null,
+        assigned_user_name: [r.user_first, r.user_last].filter(Boolean).join(' ') || null,
+        assigned_has_calendar: Boolean(r.user_google_calendar_id),
+        gcal_synced: Boolean(r.gcal_event_id),
+        gcal_configured: gcalConfigured,
+        notes: r.notes || null,
+      };
+    }).sort((a, b) => {
+      const da = a.effective_checkout_date || '';
+      const db = b.effective_checkout_date || '';
+      if (da !== db) return da.localeCompare(db);
+      const pa = a.property_name || '';
+      const pb = b.property_name || '';
+      if (pa !== pb) return pa.localeCompare(pb);
+      return (a.unit_name || '').localeCompare(b.unit_name || '');
+    });
 
     res.json({ code: 200, data });
   } catch (error) {
@@ -757,5 +774,26 @@ router.put('/checkout-notes/:id', authenticate, async (req, res) => {
     res.status(500).json({ code: 500, message: 'Failed to update checkout notes' });
   }
 });
+
+async function resyncCheckoutNoteCalendarForLease(pool, { leaseId, orgId, scheduleUrl }) {
+  if (!leaseId || !orgId || !isGoogleCalendarConfigured()) return { synced: false, status: 'skipped' };
+  const [rows] = await pool.execute(
+    `SELECT id, gcal_event_id, gcal_calendar_id
+       FROM checkout_notes
+      WHERE lease_id = ? AND org_id = ? AND gcal_event_id IS NOT NULL
+      LIMIT 1`,
+    [leaseId, orgId]
+  );
+  if (!rows.length) return { synced: false, status: 'no_synced_event' };
+  return syncCheckoutNoteToCalendar(pool, {
+    noteId: rows[0].id,
+    orgId,
+    prevEventId: rows[0].gcal_event_id,
+    prevCalendarId: rows[0].gcal_calendar_id,
+    scheduleUrl,
+  });
+}
+
+router.resyncCheckoutNoteCalendarForLease = resyncCheckoutNoteCalendarForLease;
 
 module.exports = router;

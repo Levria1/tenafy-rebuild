@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { buildCheckoutEvent, isDuplicateCheckoutEvent } = require('../src/services/googleCalendar');
+const { resolveEffectiveCheckoutDate, syncCheckoutCleaningEndDate } = require('../src/utils/checkoutDate');
 
 test('buildCheckoutEvent defaults to 9:00 AM - 9:30 AM HKT transparent event with door codes and metadata', () => {
   const event = buildCheckoutEvent({
@@ -59,4 +60,73 @@ test('isDuplicateCheckoutEvent prevents duplicating the same person or unit whil
   }, checkout), false);
   // Does NOT collide with a viewing event for the same unit
   assert.equal(isDuplicateCheckoutEvent({ summary: 'FLT 3D — Viewing (Alex)' }, checkout), false);
+});
+
+test('resolveEffectiveCheckoutDate respects near-end overrides and ignores stale pre-extension cleaning_date', () => {
+  // Normal intentional early checkout (3 days before lease end) is respected
+  assert.deepEqual(resolveEffectiveCheckoutDate('2026-12-26', '2026-12-23'), {
+    effectiveDate: '2026-12-23',
+    checkoutDate: '2026-12-23',
+    isStale: false,
+  });
+
+  // Same-day cleaning_date matches lease_end
+  assert.deepEqual(resolveEffectiveCheckoutDate('2026-12-31', '2026-12-31'), {
+    effectiveDate: '2026-12-31',
+    checkoutDate: '2026-12-31',
+    isStale: false,
+  });
+
+  // Stale pre-extension date (e.g. Nam Pak Hong 7E: lease extended to Dec 31, cleaning_date stuck on Aug 1)
+  assert.deepEqual(resolveEffectiveCheckoutDate('2026-12-31', '2026-08-01'), {
+    effectiveDate: '2026-12-31',
+    checkoutDate: null,
+    isStale: true,
+  });
+
+  // Stale post-moveout date (lease shortened from May 31 to Jan 31, cleaning_date stuck on May 31)
+  assert.deepEqual(resolveEffectiveCheckoutDate('2027-01-31', '2027-05-31'), {
+    effectiveDate: '2027-01-31',
+    checkoutDate: null,
+    isStale: true,
+  });
+
+  // Missing cleaning_date falls back to lease_end
+  assert.deepEqual(resolveEffectiveCheckoutDate('2026-12-27', null), {
+    effectiveDate: '2026-12-27',
+    checkoutDate: null,
+    isStale: false,
+  });
+});
+
+test('syncCheckoutCleaningEndDate issues parameterized update when lease end_date changes', async () => {
+  const calls = [];
+  const fakePool = {
+    async execute(sql, params) {
+      calls.push({ sql, params });
+      return [{ affectedRows: 1 }];
+    },
+  };
+
+  const skipped = await syncCheckoutCleaningEndDate(fakePool, {
+    leaseId: '101',
+    orgId: '1',
+    oldEndDate: '2026-12-31',
+    newEndDate: '2026-12-31',
+  });
+  assert.equal(skipped.updated, 0);
+  assert.equal(calls.length, 0);
+
+  const res = await syncCheckoutCleaningEndDate(fakePool, {
+    leaseId: '101',
+    orgId: '1',
+    oldEndDate: '2026-08-01',
+    newEndDate: '2026-12-31',
+  });
+  assert.equal(res.updated, 1);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].sql, /UPDATE checkout_cleaning/);
+  assert.match(calls[0].sql, /status = 0/);
+  assert.match(calls[0].sql, /created_at = updated_at/);
+  assert.deepEqual(calls[0].params, ['2026-12-31', '101', '1', '2026-08-01', '2026-12-31', 14]);
 });

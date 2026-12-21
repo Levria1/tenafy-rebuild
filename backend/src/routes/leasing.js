@@ -37,6 +37,8 @@ const { sendMail } = require('../config/mailer');
 const { getMasterPool } = require('../config/poolRegistry');
 const { checkTermination } = require('../utils/leaseTermination');
 const { renewalReplyEdit } = require('../utils/renewalReplyEdit');
+const { syncCheckoutCleaningEndDate } = require('../utils/checkoutDate');
+const { resyncCheckoutNoteCalendarForLease } = require('./cleaning');
 
 // advanceInvoiceDate is imported from utils/invoiceSchedule.js (shared with scheduler.js + invoice.js)
 
@@ -1603,12 +1605,14 @@ router.put('/:id', authenticate, requirePermission('LANDLORD/LEASING_EDIT'), asy
     const checkUnit = unit_id || null;
     const checkStart = start_date || null;
     const checkEnd = end_date !== undefined ? (end_date || null) : undefined;
+    let previousEndDate = null;
     if (checkUnit || checkStart || checkEnd !== undefined) {
       // Fetch current lease to fill in any fields not being changed
       const [[current]] = await req.pool.execute(
         'SELECT unit_id, start_date, end_date FROM leasing WHERE id = ?', [id]
       );
       if (current) {
+        previousEndDate = current.end_date;
         const effectiveUnit = checkUnit || current.unit_id;
         const effectiveStart = checkStart || current.start_date;
         const effectiveEnd = checkEnd !== undefined ? (checkEnd || '2099-12-31') : (current.end_date || '2099-12-31');
@@ -1726,6 +1730,27 @@ router.put('/:id', authenticate, requirePermission('LANDLORD/LEASING_EDIT'), asy
 
     if (fields.length > 1) {
       await req.pool.execute(`UPDATE leasing SET ${fields.join(', ')} WHERE id = ?`, params);
+    }
+
+    // Keep pending checkout_cleaning.cleaning_date (and any synced Google Calendar
+    // checkout event) aligned whenever a lease's end_date changes.
+    if (end_date !== undefined && end_date) {
+      try {
+        await syncCheckoutCleaningEndDate(req.pool, {
+          leaseId: id,
+          orgId,
+          oldEndDate: previousEndDate,
+          newEndDate: end_date,
+        });
+        const baseUrl = (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+        await resyncCheckoutNoteCalendarForLease(req.pool, {
+          leaseId: id,
+          orgId,
+          scheduleUrl: `${baseUrl}/checkout-schedule`,
+        });
+      } catch (syncErr) {
+        console.error('Sync checkout date on lease edit error (non-fatal):', syncErr.message);
+      }
     }
 
     // Replace additional tenants
@@ -2037,7 +2062,24 @@ router.post('/:id/move-out', authenticate, requirePermission('LANDLORD/LEASING_E
       [moveOutDate, id, orgId]
     );
 
+    if (moveOutDate) {
+      await syncCheckoutCleaningEndDate(conn, {
+        leaseId: id,
+        orgId,
+        oldEndDate: originalEndDate,
+        newEndDate: moveOutDate,
+      });
+    }
+
     await conn.commit();
+    if (moveOutDate) {
+      const baseUrl = (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+      resyncCheckoutNoteCalendarForLease(req.pool, {
+        leaseId: id,
+        orgId,
+        scheduleUrl: `${baseUrl}/checkout-schedule`,
+      }).catch(err => console.error('Sync checkout calendar on move-out error (non-fatal):', err.message));
+    }
     await logActivity(req, 'MOVE_OUT', 'lease', id,
       `Moved out lease ${id} on ${moveOutDate || 'the stored end date'}`);
 
@@ -2119,6 +2161,12 @@ router.post('/:id/move-out/undo', authenticate, requirePermission('LANDLORD/LEAS
           WHERE l.id = ? AND p.org_id = ? AND l.deleted_at IS NULL`,
         [earliest.original_end_date, id, orgId]
       );
+      await syncCheckoutCleaningEndDate(conn, {
+        leaseId: id,
+        orgId,
+        oldEndDate: lease.end_date,
+        newEndDate: earliest.original_end_date,
+      });
     }
 
     const [del] = await conn.execute(
@@ -2137,6 +2185,14 @@ router.post('/:id/move-out/undo', authenticate, requirePermission('LANDLORD/LEAS
     );
 
     await conn.commit();
+    if (earliest.original_end_date) {
+      const baseUrl = (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+      resyncCheckoutNoteCalendarForLease(req.pool, {
+        leaseId: id,
+        orgId,
+        scheduleUrl: `${baseUrl}/checkout-schedule`,
+      }).catch(err => console.error('Sync checkout calendar on move-out undo error (non-fatal):', err.message));
+    }
     await logActivity(req, 'UPDATE', 'lease', id,
       `Undid move-out — lease end restored to ${earliest.original_end_date}`);
 
