@@ -296,10 +296,13 @@ function TenantDetailPage() {
         <FieldValue label="Age" value={calcAge(tenantData?.birth_date)} />
         <FieldValue label="Gender" value={GENDER_MAP[tenantData?.sex] || '—'} />
       </div>
-      <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : 'repeat(3, 1fr)', gap: '0 24px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, 1fr)', gap: '0 24px' }}>
         <FieldValue label="Email" value={tenantData?.email} />
         <FieldValue label="Secondary Email" value={tenantData?.secondary_email} />
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, 1fr)', gap: '0 24px' }}>
         <FieldValue label="Phone" value={tenantData?.phone} />
+        <FieldValue label="Secondary Phone" value={tenantData?.secondary_phone} />
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : 'repeat(3, 1fr)', gap: '0 24px' }}>
         <FieldValue label="ID / Passport" value={tenantData?.id_card} />

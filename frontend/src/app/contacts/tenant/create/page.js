@@ -59,7 +59,7 @@ function TenantCreatePage() {
   // Pre-fill the form from URL params on first render.
   useEffect(() => {
     const prefill = {};
-    const fields = ['first_name', 'last_name', 'email', 'phone', 'notes'];
+    const fields = ['first_name', 'last_name', 'email', 'phone', 'secondary_phone', 'notes'];
     for (const f of fields) {
       const v = searchParams.get(f);
       if (v) prefill[f] = v;
@@ -256,7 +256,7 @@ function TenantCreatePage() {
                   </div>
                 </div>
 
-                {/* Row: Email, Secondary Email, Phone */}
+                {/* Row: Email + Secondary Email */}
                 <div style={{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', gap: 16, marginBottom: 16 }}>
                   <div style={{ flex: 1 }}>
                     <Label required>EMAIL</Label>
@@ -270,6 +270,10 @@ function TenantCreatePage() {
                       <Input placeholder="Please input secondary email" />
                     </Form.Item>
                   </div>
+                </div>
+
+                {/* Row: Phone + Secondary Phone */}
+                <div style={{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', gap: 16, marginBottom: 16 }}>
                   <div style={{ flex: 1 }}>
                     <Label>PHONE</Label>
                     <Form.Item name="phone" noStyle>
@@ -277,6 +281,12 @@ function TenantCreatePage() {
                     </Form.Item>
                     <Form.Item name="whatsapp_opt_out" valuePropName="checked" noStyle>
                       <Checkbox style={{ marginTop: 6 }}>Opt out of WhatsApp notifications</Checkbox>
+                    </Form.Item>
+                  </div>
+                  <div style={{ flex: 1 }}>
+                    <Label>SECONDARY PHONE</Label>
+                    <Form.Item name="secondary_phone" noStyle>
+                      <Input placeholder="Please input secondary phone number" />
                     </Form.Item>
                   </div>
                 </div>

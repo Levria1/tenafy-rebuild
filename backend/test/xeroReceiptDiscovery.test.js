@@ -104,3 +104,140 @@ test('discover falls back to tenant-name lookup on combined payments with empty 
   assert.equal(res.items[0].reference_match, true);
   assert.ok(listCalls.some((c) => c.senderPhone === '85298623263'));
 });
+
+test('discover finds receipts sent from secondary_phone and additional tenant details on the lease', async () => {
+  const fakeJpeg = Buffer.concat([Buffer.from('ffd8ffe0', 'hex'), Buffer.alloc(32, 0x22)]);
+  const fakePool = {
+    async execute(sql, params) {
+      if (/FROM invoice i/i.test(sql)) {
+        return [[{
+          id: '1001',
+          email: 'primary@example.com',
+          secondary_email: null,
+          phone: '+852 9111 1111',
+          secondary_phone: '+852 9222 2222',
+          leasing_id: '5001',
+        }]];
+      }
+      if (/FROM tenant t/i.test(sql) && /leasing_additional_tenant/i.test(sql)) {
+        return [[
+          {
+            id: '1001',
+            email: 'primary@example.com',
+            secondary_email: null,
+            phone: '+852 9111 1111',
+            secondary_phone: '+852 9222 2222',
+          },
+          {
+            id: '1002',
+            email: 'roommate@example.com',
+            secondary_email: 'roommate2@example.com',
+            phone: '9555 5555',
+            secondary_phone: '+852 9666 6666',
+          },
+        ]];
+      }
+      if (/FROM leasing l/i.test(sql)) {
+        return [[{
+          id: '5001',
+          tenant_id: '1001',
+          contact_phone: '9333 3333 / +852 9444 4444',
+        }]];
+      }
+      if (/FROM chat_session/i.test(sql)) {
+        assert.ok(params.includes('1001'));
+        assert.ok(params.includes('1002'));
+        return [[{ external_conversation_id: '11111111-2222-3333-4444-555555555555' }]];
+      }
+      return [[]];
+    },
+  };
+
+  const statement = {
+    date: '2026-12-21',
+    direction: 'received',
+    currency: 'HKD',
+    amount_minor: 118000,
+    payee: '',
+    reference: 'HC99999999',
+    description: 'HC99999999,/ORDP/PRIMARY TENANT',
+  };
+  const leads = [{ kind: 'invoice', id: '9001', match_basis: 'name' }];
+
+  // Case 1: receipt sent from additional tenant's secondary_phone
+  const listCalls1 = [];
+  const res1 = await discover(fakePool, '8300127259922432', statement, leads, {
+    list: async (_org, opts) => {
+      listCalls1.push(opts);
+      if (opts.senderPhone === '85296666666') {
+        return {
+          items: [{
+            message_id: 'msg-add-phone',
+            attachment_id: 'att-1',
+            conversation_id: 'aaaa1111-2222-3333-4444-555555555555',
+            channel: 'whatsapp',
+            type: 'image/jpeg',
+            size: fakeJpeg.length,
+            received_at: '2026-12-21T08:00:00.000Z',
+            name: 'slip.jpg',
+            sender_phone: '85296666666',
+          }],
+          truncated: false,
+        };
+      }
+      return { items: [], truncated: false };
+    },
+    download: async () => ({
+      file: { buffer: fakeJpeg, mimetype: 'image/jpeg', originalname: 'slip.jpg' },
+    }),
+    ocr: {
+      extractText: async () => 'Receipt number\nHC99999999\nAmount\nHKD 1,180.00\nDate\nMonday, 21 December 2026',
+    },
+  });
+
+  assert.equal(res1.items.length, 1);
+  assert.equal(res1.items[0].message_id, 'msg-add-phone');
+  assert.equal(res1.items[0].amount_minor, 118000);
+  // Confirm primary secondary_phone, lease contact_phone, and additional tenant contacts were queried
+  const queriedPhones = listCalls1.map((c) => c.senderPhone).filter(Boolean);
+  const queriedEmails = listCalls1.map((c) => c.senderEmail).filter(Boolean);
+  assert.ok(queriedEmails.includes('primary@example.com'));
+  assert.ok(queriedEmails.includes('roommate@example.com'));
+  assert.ok(queriedPhones.includes('85291111111'));
+  assert.ok(queriedPhones.includes('85292222222'));
+  assert.ok(queriedPhones.includes('85295555555'));
+  assert.ok(queriedPhones.includes('85296666666'));
+  assert.ok(listCalls1.some((c) => c.conversationId === '11111111-2222-3333-4444-555555555555'));
+
+  // Case 2: receipt sent from primary tenant's secondary_phone
+  const res2 = await discover(fakePool, '8300127259922432', statement, leads, {
+    list: async (_org, opts) => {
+      if (opts.senderPhone === '85292222222') {
+        return {
+          items: [{
+            message_id: 'msg-sec-phone',
+            attachment_id: 'att-2',
+            conversation_id: 'bbbb1111-2222-3333-4444-555555555555',
+            channel: 'whatsapp',
+            type: 'image/jpeg',
+            size: fakeJpeg.length,
+            received_at: '2026-12-21T09:00:00.000Z',
+            name: 'slip2.jpg',
+            sender_phone: '85292222222',
+          }],
+          truncated: false,
+        };
+      }
+      return { items: [], truncated: false };
+    },
+    download: async () => ({
+      file: { buffer: fakeJpeg, mimetype: 'image/jpeg', originalname: 'slip2.jpg' },
+    }),
+    ocr: {
+      extractText: async () => 'Receipt number\nHC99999999\nAmount\nHKD 1,180.00\nDate\nMonday, 21 December 2026',
+    },
+  });
+
+  assert.equal(res2.items.length, 1);
+  assert.equal(res2.items[0].message_id, 'msg-sec-phone');
+});

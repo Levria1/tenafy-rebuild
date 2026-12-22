@@ -3477,9 +3477,11 @@ router.get('/tenants/lookup', async (req, res) => {
         `SELECT id, first_name, last_name, company_name, type
            FROM tenant
           WHERE org_id = ? AND category = 1
-            AND phone IS NOT NULL AND phone <> ''
-            AND RIGHT(REGEXP_REPLACE(phone, '[^0-9]', ''), 8) = ?`,
-        [orgId, suffix]
+            AND (
+              (phone IS NOT NULL AND phone <> '' AND RIGHT(REGEXP_REPLACE(phone, '[^0-9]', ''), 8) = ?)
+              OR (secondary_phone IS NOT NULL AND secondary_phone <> '' AND RIGHT(REGEXP_REPLACE(secondary_phone, '[^0-9]', ''), 8) = ?)
+            )`,
+        [orgId, suffix, suffix]
       );
     } else {
       return fail(res, 'Provide a "phone" (at least 8 digits) or "email" query param.', 400);
@@ -3510,9 +3512,13 @@ router.get('/tenants/lookup', async (req, res) => {
            FROM leasing l
            LEFT JOIN unit u ON l.unit_id = u.id
            LEFT JOIN property p ON u.property_id = p.id AND p.deleted_at IS NULL
-          WHERE l.tenant_id = ? AND l.deleted_at IS NULL
+          WHERE (l.tenant_id = ? OR EXISTS (
+                  SELECT 1 FROM leasing_additional_tenant lat
+                   WHERE lat.leasing_id = l.id AND lat.tenant_id = ?
+                ))
+            AND l.deleted_at IS NULL
           ORDER BY l.start_date DESC`,
-        [t.id]
+        [t.id, t.id]
       );
       let best = null, bestStatus = null;
       for (const l of leases) {
@@ -3581,9 +3587,13 @@ router.get('/tenants/:id/leases', async (req, res) => {
        FROM leasing l
        LEFT JOIN unit u ON l.unit_id = u.id
        LEFT JOIN property p ON u.property_id = p.id
-       WHERE l.tenant_id = ? AND p.org_id = ? AND l.deleted_at IS NULL
+       WHERE (l.tenant_id = ? OR EXISTS (
+                SELECT 1 FROM leasing_additional_tenant lat
+                 WHERE lat.leasing_id = l.id AND lat.tenant_id = ?
+              ))
+         AND p.org_id = ? AND l.deleted_at IS NULL
        ORDER BY l.start_date DESC`,
-      [id, orgId]
+      [id, id, orgId]
     );
     // bit(1) -> boolean. A raw Buffer serialises as {"type":"Buffer","data":[0]} and
     // reads as truthy even when the bit is 0. See utils/mysqlBit.js.

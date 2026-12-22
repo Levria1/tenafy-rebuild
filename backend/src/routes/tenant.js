@@ -114,9 +114,9 @@ router.post('/contacts', authenticate, requirePermission('LANDLORD/TENANT_LIST')
     const params = [orgId];
 
     if (search) {
-      whereClause += ' AND (t.first_name LIKE ? OR t.last_name LIKE ? OR CONCAT(COALESCE(t.first_name,\'\'), \' \', COALESCE(t.last_name,\'\')) LIKE ? OR t.company_name LIKE ? OR t.email LIKE ? OR t.phone LIKE ?)';
+      whereClause += ' AND (t.first_name LIKE ? OR t.last_name LIKE ? OR CONCAT(COALESCE(t.first_name,\'\'), \' \', COALESCE(t.last_name,\'\')) LIKE ? OR t.company_name LIKE ? OR t.email LIKE ? OR t.secondary_email LIKE ? OR t.phone LIKE ? OR t.secondary_phone LIKE ?)';
       const searchParam = '%' + search + '%';
-      params.push(searchParam, searchParam, searchParam, searchParam, searchParam, searchParam);
+      params.push(searchParam, searchParam, searchParam, searchParam, searchParam, searchParam, searchParam, searchParam);
     }
 
     // Always exclude soft-deleted tenants
@@ -498,7 +498,7 @@ router.post('/:id/portal-invite', authenticate, requirePermission('LANDLORD/TENA
 
 router.post('/', authenticate, requirePermission('LANDLORD/TENANT_CREATE'), async (req, res) => {
   try {
-    const { first_name, last_name, middle_name, email, secondary_email, phone, birth_date,
+    const { first_name, last_name, middle_name, email, secondary_email, phone, secondary_phone, birth_date,
             company_name, type, sex, id_card, profession, budget, employer, salary,
             emergency_contact, referral, notes, cleaning_notes, status, lead_source_id,
             whatsapp_opt_out, id_type, file_ids } = req.body;
@@ -533,12 +533,12 @@ router.post('/', authenticate, requirePermission('LANDLORD/TENANT_CREATE'), asyn
     const cleanLast   = sanitiseNamePart(last_name);
 
     await req.pool.execute(
-      `INSERT INTO tenant (id, org_id, first_name, last_name, middle_name, email, secondary_email, phone,
+      `INSERT INTO tenant (id, org_id, first_name, last_name, middle_name, email, secondary_email, phone, secondary_phone,
        birth_date, company_name, type, sex, id_card, id_type, profession, budget, employer, salary,
        emergency_contact, referral, notes, cleaning_notes, status, lead_source_id, whatsapp_opt_out, category, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NOW())`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NOW())`,
       [tenantId, orgId, cleanFirst, cleanLast, cleanMiddle,
-       email || null, secondary_email || null, phone || null, birth_date || null,
+       email || null, secondary_email || null, phone || null, secondary_phone || null, birth_date || null,
        company_name || null, type ?? 0, sex ?? 0, id_card || null, idTypeOrInferred(cleanIdType, id_card), profession || null,
        budget || null, employer || null, salary || null, emergency_contact || null,
        referral || null, notes || null, cleaning_notes || null, status ?? 1, lead_source_id ?? null,
@@ -648,7 +648,7 @@ router.patch('/:id/email', authenticate, async (req, res) => {
 router.put('/:id/profile', authenticate, requirePermission('LANDLORD/TENANT_EDIT'), async (req, res) => {
   try {
     const { id } = req.params;
-    const { first_name, last_name, middle_name, email, secondary_email, phone, birth_date,
+    const { first_name, last_name, middle_name, email, secondary_email, phone, secondary_phone, birth_date,
             company_name, type, sex, id_card, profession, budget, employer, salary,
             emergency_contact, referral, notes, cleaning_notes, status, lead_source_id,
             whatsapp_opt_out, id_type, file_ids } = req.body;
@@ -671,13 +671,13 @@ router.put('/:id/profile', authenticate, requirePermission('LANDLORD/TENANT_EDIT
 
     await req.pool.execute(
       `UPDATE tenant SET first_name = ?, last_name = ?, middle_name = ?, email = ?, secondary_email = ?,
-       phone = ?, birth_date = ?, company_name = ?, type = ?, sex = ?, id_card = ?,
+       phone = ?, secondary_phone = ?, birth_date = ?, company_name = ?, type = ?, sex = ?, id_card = ?,
        id_type = CASE WHEN ? = 1 THEN ? ELSE id_type END, profession = ?,
        budget = ?, employer = ?, salary = ?, emergency_contact = ?, referral = ?, notes = ?,
        cleaning_notes = ?, status = ?, lead_source_id = ?, whatsapp_opt_out = ?,
        updated_at = NOW() WHERE id = ?`,
       [cleanFirst, cleanLast, cleanMiddle, email || null, secondary_email || null,
-       phone || null, birth_date || null, company_name || null, type ?? 0, sex ?? 0,
+       phone || null, secondary_phone || null, birth_date || null, company_name || null, type ?? 0, sex ?? 0,
        id_card || null, updateIdType, idTypeOrInferred(cleanIdType, id_card), profession || null, budget || null, employer || null, salary || null,
        emergency_contact || null, referral || null, notes || null, cleaning_notes || null, status ?? 1, lead_source_id ?? null,
        whatsapp_opt_out ? 1 : 0, id]

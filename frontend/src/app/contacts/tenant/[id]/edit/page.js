@@ -237,6 +237,9 @@ export default function TenantEditPage() {
                       <Input placeholder="Please input secondary email" />
                     </Form.Item>
                   </div>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', gap: 16, marginBottom: 16 }}>
                   <div style={{ flex: 1 }}>
                     <Label>PHONE</Label>
                     <Form.Item name="phone" noStyle>
@@ -244,6 +247,12 @@ export default function TenantEditPage() {
                     </Form.Item>
                     <Form.Item name="whatsapp_opt_out" valuePropName="checked" noStyle>
                       <Checkbox style={{ marginTop: 6 }}>Opt out of WhatsApp notifications</Checkbox>
+                    </Form.Item>
+                  </div>
+                  <div style={{ flex: 1 }}>
+                    <Label>SECONDARY PHONE</Label>
+                    <Form.Item name="secondary_phone" noStyle>
+                      <Input placeholder="Please input secondary phone number" />
                     </Form.Item>
                   </div>
                 </div>
