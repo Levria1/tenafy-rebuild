@@ -57,7 +57,7 @@ async function listActiveStaff(pool, orgId) {
   const [users] = await pool.execute(
     `SELECT id, first_name, last_name, email, google_calendar_id
        FROM user
-      WHERE org_id = ? AND status = 1 AND deleted_at IS NULL
+      WHERE org_id = ? AND status = 1
       ORDER BY first_name ASC, last_name ASC`,
     [orgId]
   );
