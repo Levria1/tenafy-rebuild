@@ -1442,7 +1442,13 @@ function ApiKeySettings({ isMobile }) {
     try {
       const values = await form.validateFields();
       setSaving(true);
-      const r = await settings.createApiKey(values);
+      const accessMode = values.access_mode || 'checkout_edit';
+      const payload = {
+        name: values.name,
+        read_only: accessMode !== 'full',
+        write_scopes: accessMode === 'checkout_edit' ? ['checkout_schedule'] : [],
+      };
+      const r = await settings.createApiKey(payload);
       if (r.data.code === 200) {
         setNewKey(r.data.data.api_key);
         message.success('API key created');
@@ -1456,6 +1462,14 @@ function ApiKeySettings({ isMobile }) {
     } finally {
       setSaving(false);
     }
+  };
+
+  const renderAccessTag = (record) => {
+    const readOnly = Number(record.read_only) === 1;
+    const scopes = Array.isArray(record.write_scopes) ? record.write_scopes : [];
+    if (!readOnly) return <Tag color="volcano">Full Access</Tag>;
+    if (scopes.includes('checkout_schedule')) return <Tag color="blue">View All + Edit Checkout</Tag>;
+    return <Tag color="default">View Only</Tag>;
   };
 
   const handleToggleStatus = async (record) => {
@@ -1502,6 +1516,10 @@ function ApiKeySettings({ isMobile }) {
   const columns = [
     { title: 'Name', dataIndex: 'name', key: 'name' },
     {
+      title: 'Permissions', key: 'permissions',
+      render: (_, record) => renderAccessTag(record),
+    },
+    {
       title: 'API Key', dataIndex: 'api_key', key: 'api_key',
       render: (v) => (
         <Space>
@@ -1542,7 +1560,10 @@ function ApiKeySettings({ isMobile }) {
 
   const renderApiKeyCard = (r) => (
     <Card size="small" style={{ borderRadius: 8 }}>
-      <div style={{ fontWeight: 500, marginBottom: 4 }}>{r.name}</div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+        <span style={{ fontWeight: 500 }}>{r.name}</span>
+        {renderAccessTag(r)}
+      </div>
       <div style={{ marginBottom: 4 }}>
         <Space>
           <code style={{ fontSize: 12 }}>{r.api_key.substring(0, 12)}...{r.api_key.substring(r.api_key.length - 6)}</code>
@@ -1577,7 +1598,7 @@ function ApiKeySettings({ isMobile }) {
           Manage API keys for external integrations. Use these keys to access your organization&apos;s public data via the API.
         </p>
         <div style={{ marginBottom: 16 }}>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setModalOpen(true); }} block={isMobile}>
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); form.setFieldsValue({ access_mode: 'checkout_edit' }); setModalOpen(true); }} block={isMobile}>
             Create API Key
           </Button>
         </div>
@@ -1627,9 +1648,23 @@ function ApiKeySettings({ isMobile }) {
           <Button key="create" type="primary" onClick={handleCreate} loading={saving}>Create</Button>,
         ]}
       >
-        <Form form={form} layout="vertical" style={{ marginTop: 16 }}>
+        <Form form={form} layout="vertical" style={{ marginTop: 16 }} initialValues={{ access_mode: 'checkout_edit' }}>
           <Form.Item name="name" label="Key Name" rules={[{ required: true, message: 'Please enter a name for this key' }]}>
-            <Input placeholder="e.g. Vacancy Scraper, Partner Integration" />
+            <Input placeholder="e.g. Checkout Bot, Partner Integration" />
+          </Form.Item>
+          <Form.Item
+            name="access_mode"
+            label="Access Level"
+            rules={[{ required: true }]}
+            extra="Scoped keys enforce read-only on every other endpoint at the API gateway."
+          >
+            <Select
+              options={[
+                { value: 'checkout_edit', label: 'View All + Edit Checkout Schedule (Recommended)' },
+                { value: 'read_only', label: 'View Only (Read-Only across all public endpoints)' },
+                { value: 'full', label: 'Full Access (Read & Write across all public endpoints)' },
+              ]}
+            />
           </Form.Item>
         </Form>
       </Modal>
@@ -1640,18 +1675,20 @@ function ApiKeySettings({ isMobile }) {
           Use the <code>X-API-Key</code> header with your key to access the public endpoints:
         </p>
         <pre style={{ background: '#f5f5f5', padding: 16, borderRadius: 6, fontSize: 12, overflow: 'auto' }}>
-{`# Get available units (defaults to today)
-GET /api/public/units/available
+{`# Get this week's checkout schedule (and assignable staff list)
+GET /api/public/checkout-schedule?week_of=2026-12-21
 X-API-Key: pk_your_key_here
 
-# Get available units on a specific date
-GET /api/public/units/available?date=2026-04-01
+# Move checkout date, assign staff (Dennis/CL), or edit notes & door codes
+# (Auto-syncs Google Calendar; :id accepts checkout_notes.id or lease_id)
+PUT /api/public/checkout-schedule/:id
+X-API-Key: pk_your_key_here
+Content-Type: application/json
+{"checkout_date":"2026-12-26","assigned_staff":"Dennis","notes":"Keys on desk"}
 
-# Filter by property
-GET /api/public/units/available?propertyId=123&date=2026-04-01
-
-# Get properties with vacancy counts
-GET /api/public/properties`}
+# Get available units (view-only works with all keys)
+GET /api/public/units/available
+X-API-Key: pk_your_key_here`}
         </pre>
       </Card>
     </>

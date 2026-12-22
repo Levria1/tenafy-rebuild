@@ -63,6 +63,7 @@ const { publicLabelFields } = require('../utils/publicPropertyLabel');
 // AND runs against req.pool, so multi-tenant isolation is enforced in two places.
 router.use(authenticateApiKey);
 router.use('/stamping', require('./publicStamping'));
+router.use('/checkout-schedule', require('./publicCheckoutSchedule'));
 
 // Static advertising automation routes must precede the dynamic resource routes.
 // Read-only API keys are allowed to fetch a plan; authenticateApiKey rejects the

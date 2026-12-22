@@ -5,6 +5,7 @@ const jwt = require('jsonwebtoken');
 const config = require('../config');
 const { getMasterPool, getOrgPool } = require('../config/poolRegistry');
 const { authenticateMaster } = require('../middleware/masterAuth');
+const { normalizeWriteScopes } = require('../middleware/apiKeyAuth');
 const { provisionOrg } = require('../services/orgProvisioner');
 const { orgTodaySql } = require('../utils/orgTime');
 
@@ -187,13 +188,18 @@ router.get('/api-keys', authenticateMaster, async (req, res) => {
   try {
     const masterPool = getMasterPool();
     const [keys] = await masterPool.execute(
-      `SELECT k.id, k.org_id, k.api_key, k.name, k.status, k.read_only, k.created_at, k.last_used_at,
+      `SELECT k.id, k.org_id, k.api_key, k.name, k.status, k.read_only, k.write_scopes, k.created_at, k.last_used_at,
               o.display_name AS org_name
        FROM api_keys k
        LEFT JOIN organizations o ON k.org_id = o.id
        ORDER BY k.created_at DESC`
     );
-    res.json({ code: 200, data: keys });
+    const formatted = keys.map((k) => ({
+      ...k,
+      read_only: Number(k.read_only) === 1 ? 1 : 0,
+      write_scopes: normalizeWriteScopes(k.write_scopes),
+    }));
+    res.json({ code: 200, data: formatted });
   } catch (error) {
     console.error('List API keys error:', error);
     res.status(500).json({ code: 500, message: 'Server error' });
@@ -203,7 +209,7 @@ router.get('/api-keys', authenticateMaster, async (req, res) => {
 // POST /api/master/api-keys - Create a new API key
 router.post('/api-keys', authenticateMaster, async (req, res) => {
   try {
-    const { org_id, name, read_only } = req.body;
+    const { org_id, name, read_only, write_scopes } = req.body;
     if (!org_id) {
       return res.status(400).json({ code: 400, message: 'org_id is required' });
     }
@@ -220,35 +226,48 @@ router.post('/api-keys', authenticateMaster, async (req, res) => {
     const apiKey = 'pk_' + crypto.randomBytes(32).toString('hex');
 
     // read_only is a hard guarantee, not a hint: authenticateApiKey rejects every
-    // non-GET/HEAD/OPTIONS request from such a key before any route runs. Until now
-    // this route could not set it, so every key minted here was read-write — which is
-    // more privilege than most integrations (the posting-plan script, a website feed)
-    // actually need.
-    const readOnly = read_only ? 1 : 0;
+    // non-GET/HEAD/OPTIONS request from such a key before any route runs unless
+    // explicitly covered by write_scopes.
+    const writeScopes = normalizeWriteScopes(write_scopes);
+    const readOnly = (read_only || writeScopes.length > 0) ? 1 : 0;
+    const writeScopesJson = writeScopes.length ? JSON.stringify(writeScopes) : null;
 
     await masterPool.execute(
-      'INSERT INTO api_keys (id, org_id, api_key, name, status, read_only, created_at) VALUES (?, ?, ?, ?, 1, ?, NOW())',
-      [id, org_id, apiKey, name || 'Default', readOnly]
+      'INSERT INTO api_keys (id, org_id, api_key, name, status, read_only, write_scopes, created_at) VALUES (?, ?, ?, ?, 1, ?, ?, NOW())',
+      [id, org_id, apiKey, name || 'Default', readOnly, writeScopesJson]
     );
 
-    res.json({ code: 200, data: { id, api_key: apiKey, name: name || 'Default', read_only: readOnly } });
+    res.json({ code: 200, data: { id, api_key: apiKey, name: name || 'Default', read_only: readOnly, write_scopes: writeScopes } });
   } catch (error) {
     console.error('Create API key error:', error);
     res.status(500).json({ code: 500, message: 'Server error' });
   }
 });
 
-// PUT /api/master/api-keys/:id - Update API key (name, status)
+// PUT /api/master/api-keys/:id - Update API key (name, status, read_only, write_scopes)
 router.put('/api-keys/:id', authenticateMaster, async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, status } = req.body;
+    const { name, status, read_only, write_scopes } = req.body;
     const masterPool = getMasterPool();
 
     const updates = [];
     const params = [];
     if (name !== undefined) { updates.push('name = ?'); params.push(name); }
     if (status !== undefined) { updates.push('status = ?'); params.push(status); }
+    if (write_scopes !== undefined) {
+      const normalized = normalizeWriteScopes(write_scopes);
+      updates.push('write_scopes = ?');
+      params.push(normalized.length ? JSON.stringify(normalized) : null);
+      if (normalized.length > 0 && read_only === undefined) {
+        updates.push('read_only = ?');
+        params.push(1);
+      }
+    }
+    if (read_only !== undefined) {
+      updates.push('read_only = ?');
+      params.push(read_only ? 1 : 0);
+    }
 
     if (!updates.length) return res.status(400).json({ code: 400, message: 'Nothing to update' });
 

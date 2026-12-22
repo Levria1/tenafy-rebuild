@@ -4,6 +4,7 @@ const router = express.Router();
 const crypto = require('crypto');
 const { authenticate, requireSuperAdmin, requirePermission } = require('../middleware/auth');
 const { getMasterPool } = require('../config/poolRegistry');
+const { normalizeWriteScopes } = require('../middleware/apiKeyAuth');
 const { logActivity } = require('../utils/activityLog');
 const { loadChaseSettings, serialiseCategories, numOr, CHASE_DEFAULTS } = require('../utils/chaseSettings');
 const genId = () => (BigInt(Date.now()) * BigInt(1000000) + BigInt(Math.floor(Math.random() * 1000000))).toString();
@@ -776,10 +777,15 @@ router.get('/setting/api-keys', authenticate, requireSuperAdmin, async (req, res
     const orgId = req.user.orgId;
     const masterPool = getMasterPool();
     const [keys] = await masterPool.execute(
-      'SELECT id, api_key, name, status, read_only, created_at, last_used_at FROM api_keys WHERE org_id = ? ORDER BY created_at DESC',
+      'SELECT id, api_key, name, status, read_only, write_scopes, created_at, last_used_at FROM api_keys WHERE org_id = ? ORDER BY created_at DESC',
       [orgId]
     );
-    res.json({ code: 200, data: keys });
+    const formatted = keys.map((k) => ({
+      ...k,
+      read_only: Number(k.read_only) === 1 ? 1 : 0,
+      write_scopes: normalizeWriteScopes(k.write_scopes),
+    }));
+    res.json({ code: 200, data: formatted });
   } catch (err) {
     console.error('List API keys error:', err);
     res.status(500).json({ code: 500, message: err.message });
@@ -791,7 +797,11 @@ router.post('/setting/api-keys', authenticate, requireSuperAdmin, async (req, re
   try {
     const orgId = req.user.orgId;
     const { name } = req.body;
-    const readOnly = req.body.read_only ? 1 : 0;
+    const writeScopes = normalizeWriteScopes(req.body.write_scopes);
+    // Any key with narrow write_scopes is forced to read_only=1 so writes outside
+    // those scopes are rejected at the middleware boundary.
+    const readOnly = (req.body.read_only || writeScopes.length > 0) ? 1 : 0;
+    const writeScopesJson = writeScopes.length ? JSON.stringify(writeScopes) : null;
     const masterPool = getMasterPool();
 
     // Check if public API is enabled
@@ -807,29 +817,42 @@ router.post('/setting/api-keys', authenticate, requireSuperAdmin, async (req, re
     const apiKey = 'pk_' + crypto.randomBytes(32).toString('hex');
 
     await masterPool.execute(
-      'INSERT INTO api_keys (id, org_id, api_key, name, status, read_only, created_at) VALUES (?, ?, ?, ?, 1, ?, NOW())',
-      [id, orgId, apiKey, name || 'Default', readOnly]
+      'INSERT INTO api_keys (id, org_id, api_key, name, status, read_only, write_scopes, created_at) VALUES (?, ?, ?, ?, 1, ?, ?, NOW())',
+      [id, orgId, apiKey, name || 'Default', readOnly, writeScopesJson]
     );
 
-    res.json({ code: 200, data: { id, api_key: apiKey, name: name || 'Default', read_only: readOnly } });
+    res.json({ code: 200, data: { id, api_key: apiKey, name: name || 'Default', read_only: readOnly, write_scopes: writeScopes } });
   } catch (err) {
     console.error('Create API key error:', err);
     res.status(500).json({ code: 500, message: err.message });
   }
 });
 
-// PUT /api/user/setting/api-keys/:id - Update API key (name, status)
+// PUT /api/user/setting/api-keys/:id - Update API key (name, status, read_only, write_scopes)
 router.put('/setting/api-keys/:id', authenticate, requireSuperAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const orgId = req.user.orgId;
-    const { name, status } = req.body;
+    const { name, status, read_only, write_scopes } = req.body;
     const masterPool = getMasterPool();
 
     const updates = [];
     const params = [];
     if (name !== undefined) { updates.push('name = ?'); params.push(name); }
     if (status !== undefined) { updates.push('status = ?'); params.push(status); }
+    if (write_scopes !== undefined) {
+      const normalized = normalizeWriteScopes(write_scopes);
+      updates.push('write_scopes = ?');
+      params.push(normalized.length ? JSON.stringify(normalized) : null);
+      if (normalized.length > 0 && read_only === undefined) {
+        updates.push('read_only = ?');
+        params.push(1);
+      }
+    }
+    if (read_only !== undefined) {
+      updates.push('read_only = ?');
+      params.push(read_only ? 1 : 0);
+    }
 
     if (!updates.length) return res.status(400).json({ code: 400, message: 'Nothing to update' });
 

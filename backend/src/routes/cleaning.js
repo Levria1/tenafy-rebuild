@@ -794,6 +794,7 @@ async function resyncCheckoutNoteCalendarForLease(pool, { leaseId, orgId, schedu
   });
 }
 
+router.syncCheckoutNoteToCalendar = syncCheckoutNoteToCalendar;
 router.resyncCheckoutNoteCalendarForLease = resyncCheckoutNoteCalendarForLease;
 
 module.exports = router;

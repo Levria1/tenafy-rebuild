@@ -11,6 +11,42 @@ const READ_ONLY_SAFE_POSTS = new Set([
   '/units/resolve',
 ]);
 
+// Named narrow write scopes that may be attached to a read_only=1 key.
+// Each scope maps to an exact predicate over (method, normalizedPath) relative
+// to /api/public. A read_only=1 key with write_scopes=["checkout_schedule"] can
+// read across all /api/public GET routes, and write ONLY on /checkout-schedule/*.
+const WRITE_SCOPE_MATCHERS = {
+  checkout_schedule: (method, normalizedPath) =>
+    ['PUT', 'PATCH', 'POST'].includes(method) &&
+    (normalizedPath === '/checkout-schedule' || normalizedPath.startsWith('/checkout-schedule/')),
+};
+
+const VALID_WRITE_SCOPES = Object.keys(WRITE_SCOPE_MATCHERS);
+
+function normalizeWriteScopes(raw) {
+  if (!raw) return [];
+  let list = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      list = Array.isArray(parsed) ? parsed : [trimmed];
+    } catch {
+      list = trimmed.split(',').map((s) => s.trim());
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const unique = new Set();
+  for (const item of list) {
+    const key = String(item || '').trim().toLowerCase();
+    if (key && Object.prototype.hasOwnProperty.call(WRITE_SCOPE_MATCHERS, key)) {
+      unique.add(key);
+    }
+  }
+  return [...unique];
+}
+
 // The middleware is mounted inside the public router, so req.path is already
 // relative to /api/public. Compared with the trailing slash stripped so
 // "/units/resolve/" cannot slip past the set.
@@ -18,6 +54,18 @@ function isReadOnlySafePost(req) {
   if (req.method !== 'POST') return false;
   const path = String(req.path || '').replace(/\/+$/, '') || '/';
   return READ_ONLY_SAFE_POSTS.has(path);
+}
+
+function isWritePermittedForKey(req, apiKeyMeta) {
+  if (!apiKeyMeta?.readOnly) return true;
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return true;
+  if (isReadOnlySafePost(req)) return true;
+  const normalizedPath = String(req.path || '').replace(/\/+$/, '') || '/';
+  const scopes = Array.isArray(apiKeyMeta.writeScopes) ? apiKeyMeta.writeScopes : [];
+  return scopes.some((scope) => {
+    const matcher = WRITE_SCOPE_MATCHERS[scope];
+    return typeof matcher === 'function' && matcher(req.method, normalizedPath);
+  });
 }
 
 /**
@@ -34,7 +82,7 @@ const authenticateApiKey = async (req, res, next) => {
 
     const masterPool = getMasterPool();
     const [rows] = await masterPool.execute(
-      `SELECT k.id, k.org_id, k.name, k.status, k.read_only, o.public_api_enabled
+      `SELECT k.id, k.org_id, k.name, k.status, k.read_only, k.write_scopes, o.public_api_enabled
        FROM api_keys k
        JOIN organizations o ON k.org_id = o.id
        WHERE k.api_key = ?`,
@@ -69,20 +117,21 @@ const authenticateApiKey = async (req, res, next) => {
       return res.status(500).json({ code: 500, message: 'Database connection error' });
     }
 
+    const writeScopes = normalizeWriteScopes(keyRow.write_scopes);
     req.apiKey = {
       id: keyRow.id,
       orgId: keyRow.org_id,
       name: keyRow.name,
       readOnly: Number(keyRow.read_only) === 1,
+      writeScopes,
     };
 
-    // Read-only keys may only read: allow GET/HEAD/OPTIONS, reject any write.
-    // The allowlist below covers the handful of POSTs that are semantically
-    // reads — see READ_ONLY_SAFE_POSTS.
-    if (req.apiKey.readOnly
-        && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)
-        && !isReadOnlySafePost(req)) {
-      return res.status(403).json({ code: 403, message: 'This API key is read-only; write operations are not permitted.' });
+    // Enforce read_only and narrow write_scopes before any route handler runs.
+    if (!isWritePermittedForKey(req, req.apiKey)) {
+      const msg = writeScopes.length
+        ? `This API key only allows write operations for: ${writeScopes.join(', ')}. All other endpoints are view-only.`
+        : 'This API key is read-only; write operations are not permitted.';
+      return res.status(403).json({ code: 403, message: msg });
     }
 
     // Update last_used_at (fire-and-forget)
@@ -95,4 +144,12 @@ const authenticateApiKey = async (req, res, next) => {
   }
 };
 
-module.exports = { authenticateApiKey, READ_ONLY_SAFE_POSTS, isReadOnlySafePost };
+module.exports = {
+  authenticateApiKey,
+  READ_ONLY_SAFE_POSTS,
+  VALID_WRITE_SCOPES,
+  WRITE_SCOPE_MATCHERS,
+  normalizeWriteScopes,
+  isReadOnlySafePost,
+  isWritePermittedForKey,
+};
