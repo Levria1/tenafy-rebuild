@@ -8,6 +8,7 @@ const uid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const dayMs = 86400000;
 const textCache = new Map();
 const bankRefCache = new Map();
+const combinedRefCache = new Map();
 
 function email(value) {
   return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim()) ? value.trim().toLowerCase() : '';
@@ -142,7 +143,7 @@ async function loadContactWithThreads(pool, org, contact, leaseIds = []) {
 async function contactsFor(pool, org, candidates, statement = null) {
   const ids = candidates.filter(c=>c.kind==='invoice' &&
     ['name','name_and_reference','reference','property_unit','wise_short_name','lease_deposit_reference','outside_bank_scope','partial_name','partial_name_and_reference',
-      'remittance_name','remittance_name_and_reference','bank_reference_receipt'].includes(c.match_basis)).map(c=>c.id);
+      'remittance_name','remittance_name_and_reference','bank_reference_receipt','combined_invoice_receipt','combined_invoice_name'].includes(c.match_basis)).map(c=>c.id);
   if (ids.length) {
     const [rows] = await pool.execute(
       `SELECT DISTINCT CAST(t.id AS CHAR) AS id, t.email, t.secondary_email, t.phone, t.secondary_phone,
@@ -463,4 +464,118 @@ async function discoverByBankReference(pool, org, statement, openInvoices, deps 
   return value;
 }
 
-module.exports = { discover, discoverByBankReference, ocrText, contactsFor, statementReferenceTokens };
+// Combined-invoice (2–3 open unpaid invoices summing to exact bank amount)
+// matcher: checks Switchboard slips for each candidate tenant group (including
+// secondary_phone, additional tenants, and unlinked chat_session threads) to
+// verify the exact currency + amount + date slip and link the unique tenant.
+async function discoverCombinedByReceipt(pool, org, statement, combinedGroups, policy = null, deps = {}) {
+  if (!Array.isArray(combinedGroups) || !combinedGroups.length) {
+    return { matched_group: null, receipt: null };
+  }
+  const expectedRefs = statementReferenceTokens(statement);
+  const groupKey = combinedGroups.map(g => `${g.tenant_id}:${g.invoices.map(i => i.id).sort().join('+')}`).sort().join('|');
+  const cacheKey = `${org}:${statement.date}:${statement.currency}:${statement.amount_minor}:${[...expectedRefs].sort().join(',')}:${groupKey}`;
+  if (!deps.bypassCache) {
+    const cached = combinedRefCache.get(cacheKey);
+    if (cached && cached.expires > Date.now()) return cached.value;
+  }
+
+  const signal = deps.signal || AbortSignal.timeout(8500);
+  const fetchList = deps.list || switchboard.list;
+  const download = deps.download || switchboard.download;
+  const bank = Date.parse(statement.date);
+
+  const enrichedGroups = [];
+  for (const group of combinedGroups.slice(0, 6)) {
+    const [enriched] = await loadContactWithThreads(pool, org, group.contact, group.leaseIds || []);
+    enrichedGroups.push({ group, contact: enriched });
+  }
+
+  const threadSet = new Set();
+  const phoneSet = new Set();
+  const emailSet = new Set();
+  for (const { contact } of enrichedGroups) {
+    for (const id of contact.threads) threadSet.add(id);
+    for (const p of contactPhones(contact, statement.currency)) phoneSet.add(p);
+    for (const e of contactEmails(contact)) emailSet.add(e);
+  }
+
+  const matches = new Map();
+  const collect = items => {
+    for (const item of items || []) {
+      const received = Date.parse(item.received_at);
+      if (!Number.isFinite(received) || Math.abs(Math.floor(received / dayMs) - bank / dayMs) > 7) continue;
+      matches.set(item.message_id + ':' + item.attachment_id, item);
+    }
+  };
+
+  try {
+    const threadCalls = [...threadSet].slice(0, 6).map(conversationId =>
+      fetchList(org, { conversationId, includeSender: true, signal }));
+    const selectorList = [
+      ...[...phoneSet].map(senderPhone => ({ senderPhone })),
+      ...[...emailSet].map(senderEmail => ({ senderEmail })),
+    ].slice(0, 12);
+    const selectorCalls = selectorList.map(selector =>
+      fetchList(org, { date: statement.date, includeSender: true, signal, ...selector }));
+    const settled = await Promise.allSettled([...threadCalls, ...selectorCalls]);
+    for (const res of settled) {
+      if (res.status === 'fulfilled') collect(res.value.items);
+    }
+  } catch { /* Proceed with whatever attachments were collected. */ }
+
+  const nearby = [...matches.values()].sort(
+    (a, b) => Math.abs(Date.parse(a.received_at) - bank) - Math.abs(Date.parse(b.received_at) - bank)
+  );
+
+  let verifiedReceipt = null;
+  let verifiedItem = null;
+  for (const item of nearby.slice(0, 6)) {
+    if (signal.aborted) break;
+    try {
+      const { file } = await download(org, item.message_id, item.attachment_id, undefined, signal);
+      const rawText = await ocrText(org, file, signal, deps.ocr);
+      const extracted = slips.suggestions(rawText);
+      if (!agreesWithBank(extracted, statement)) continue;
+      const refMatched = ocrMatchesBankReference(extracted, rawText, expectedRefs);
+      // If both statement and receipt carry distinct non-matching bank refs, reject.
+      if (expectedRefs.size && extracted.transfer_reference && normal(extracted.transfer_reference).length >= 6 && !refMatched) {
+        continue;
+      }
+      const { sender_email, sender_phone, ...source } = item;
+      verifiedItem = item;
+      verifiedReceipt = { ...source, ...extracted, reference_match: refMatched };
+      if (refMatched || !expectedRefs.size) break;
+    } catch { /* Try next candidate attachment. */ }
+  }
+
+  let matchedGroup = null;
+  if (verifiedReceipt && verifiedItem) {
+    const matching = enrichedGroups.filter(({ contact }) => matchingSender(verifiedItem, contact, statement.currency));
+    if (matching.length === 1) {
+      matchedGroup = matching[0].group;
+    }
+  }
+
+  // Fallback without a Switchboard slip ONLY when the bank line explicitly names
+  // a unique tenant whose 2–3 open invoices sum to the exact bank amount.
+  if (!matchedGroup && policy?.payee && !['identity_conflict', 'identity_unreadable'].includes(policy.mode)) {
+    const { matchesCandidate, candidateNames } = require('../utils/xeroStatementIdentity');
+    const named = combinedGroups.filter(g => matchesCandidate(policy, {
+      kind: 'invoice',
+      _identity_names: g.identity_names || candidateNames(g.contact),
+      _identity_company: Number(g.contact?.type) === 1,
+    }));
+    if (named.length === 1) matchedGroup = named[0];
+  }
+
+  const value = { matched_group: matchedGroup, receipt: verifiedReceipt };
+  if (!deps.bypassCache && (matchedGroup || verifiedReceipt)) {
+    combinedRefCache.delete(cacheKey);
+    combinedRefCache.set(cacheKey, { value, expires: Date.now() + 5 * 60000 });
+    if (combinedRefCache.size > 150) combinedRefCache.delete(combinedRefCache.keys().next().value);
+  }
+  return value;
+}
+
+module.exports = { discover, discoverByBankReference, discoverCombinedByReceipt, ocrText, contactsFor, statementReferenceTokens };

@@ -326,6 +326,123 @@ async function fetchOpenExactAmountInvoices(pool, orgId, mapping, statement) {
   return rows;
 }
 
+function findCombinedSubsetForTenant(invoices, targetMinor) {
+  const usable = invoices
+    .filter(inv => Number.isSafeInteger(inv.outstanding_minor) && inv.outstanding_minor > 0 && inv.outstanding_minor < targetMinor)
+    .slice(0, 12);
+  if (usable.length < 2) return null;
+  const subsets = [];
+  const scoreSubset = list => {
+    const sameLease = new Set(list.map(i => String(i.leasing_id || ''))).size === 1 ? 0 : 1;
+    const avgDays = list.reduce((acc, i) => acc + Math.abs(Number(i.days_from_date || 0)), 0) / list.length;
+    return sameLease * 100000 + list.length * 1000 + avgDays;
+  };
+  for (let i = 0; i < usable.length; i++) {
+    for (let j = i + 1; j < usable.length; j++) {
+      if (usable[i].outstanding_minor + usable[j].outstanding_minor === targetMinor) {
+        subsets.push([usable[i], usable[j]]);
+      }
+      for (let k = j + 1; k < usable.length; k++) {
+        if (usable[i].outstanding_minor + usable[j].outstanding_minor + usable[k].outstanding_minor === targetMinor) {
+          subsets.push([usable[i], usable[j], usable[k]]);
+        }
+      }
+    }
+  }
+  if (!subsets.length) return null;
+  subsets.sort((a, b) => scoreSubset(a) - scoreSubset(b));
+  // Prefer the single cleanest same-lease / closest-date subset; reject if two
+  // distinct same-length same-lease subsets tie identically on due dates.
+  const best = subsets[0];
+  if (subsets.length > 1) {
+    const second = subsets[1];
+    if (Math.abs(scoreSubset(best) - scoreSubset(second)) < 1) {
+      // Allow deposit-before-rent tie-break if one subset includes deposit and the other doesn't.
+      const hasDeposit = list => list.some(inv => /\bdeposit\b/i.test(String(inv.category || '')));
+      if (hasDeposit(best) && !hasDeposit(second)) return best;
+      if (hasDeposit(second) && !hasDeposit(best)) return second;
+      return null;
+    }
+  }
+  return best;
+}
+
+async function fetchOpenCombinedInvoiceGroups(pool, orgId, mapping, statement) {
+  const paid = `(SELECT COALESCE(SUM(al.amount),0) FROM accounting_line al
+    JOIN accounting a ON a.id=al.accounting_id AND a.org_id=i.org_id AND a.deleted_at IS NULL
+    WHERE al.invoice_code=i.invoice_code AND al.deleted_at IS NULL)`;
+  const runScoped = async (scope) => {
+    const [rows] = await pool.execute(
+      `SELECT i.id, i.invoice_code, i.amount, i.amount-${paid} AS outstanding,
+              DATE_FORMAT(i.due_on,'%Y-%m-%d') AS due_on, DATEDIFF(i.due_on,?) AS days_from_date,
+              CAST(i.tenant_id AS CHAR) AS tenant_id, CAST(i.leasing_id AS CHAR) AS leasing_id,
+              t.first_name, t.middle_name, t.last_name, t.company_name, t.type,
+              t.email, t.secondary_email, t.phone, t.secondary_phone,
+              u.name AS unit_name, p.display_name AS property_name, c.name AS category
+         FROM invoice i
+         JOIN property p ON p.id=i.property_id AND p.org_id=i.org_id AND p.deleted_at IS NULL AND ${scope.sql}
+         LEFT JOIN unit u ON u.id=i.unit_id AND u.property_id=p.id
+         LEFT JOIN tenant t ON t.id=i.tenant_id AND t.org_id=i.org_id AND t.deleted_at IS NULL
+         LEFT JOIN category_setting c ON c.id=i.category AND c.org_id=i.org_id
+        WHERE i.org_id=? AND i.deleted_at IS NULL AND i.status IN (0,2)
+          AND i.currency_id=? AND i.type=0 AND i.amount > 0 AND i.amount < ?
+          AND NOT EXISTS (SELECT 1 FROM accounting_line other_line
+            JOIN accounting other_payment ON other_payment.id=other_line.accounting_id
+              AND other_payment.org_id=i.org_id AND other_payment.deleted_at IS NULL
+            WHERE other_line.invoice_code=i.invoice_code AND other_line.deleted_at IS NULL
+              AND (other_payment.currency_id IS NULL OR other_payment.currency_id<>i.currency_id
+                OR other_payment.currency_type IS NULL OR UPPER(TRIM(other_payment.currency_type))<>?))
+        HAVING outstanding > 0 AND outstanding < ?
+        ORDER BY ABS(days_from_date), i.id
+        LIMIT 150`,
+      [statement.date, ...scope.params, orgId, mapping.currency_id, statement.amount, statement.currency, statement.amount]
+    );
+    return rows;
+  };
+  let rows = await runScoped(propertyScopeFor(mapping, statement));
+  if (!rows.length && !mapping.all_properties_incoming && !mapping.fixed_property_ids?.length) {
+    rows = await runScoped({ sql: '1=1', params: [] });
+  }
+  const byTenant = new Map();
+  for (const r of rows) {
+    const tid = String(r.tenant_id || '').trim();
+    if (!tid) continue;
+    const outMinor = decimalMinor(r.outstanding, statement.digits);
+    if (!outMinor || outMinor >= statement.amount_minor) continue;
+    const item = { ...r, id: String(r.id), outstanding_minor: outMinor };
+    if (!byTenant.has(tid)) byTenant.set(tid, []);
+    byTenant.get(tid).push(item);
+  }
+  const groups = [];
+  for (const [tenantId, list] of byTenant.entries()) {
+    if (list.length < 2) continue;
+    const total = list.reduce((sum, i) => sum + i.outstanding_minor, 0);
+    if (total < statement.amount_minor) continue;
+    const subset = findCombinedSubsetForTenant(list, statement.amount_minor);
+    if (!subset) continue;
+    const first = subset[0];
+    groups.push({
+      tenant_id: tenantId,
+      contact: {
+        id: tenantId,
+        first_name: first.first_name,
+        middle_name: first.middle_name,
+        last_name: first.last_name,
+        company_name: first.company_name,
+        type: first.type,
+        email: first.email,
+        secondary_email: first.secondary_email,
+        phone: first.phone,
+        secondary_phone: first.secondary_phone,
+      },
+      identity_names: identity.candidateNames(first),
+      leaseIds: [...new Set(subset.map(i => i.leasing_id).filter(Boolean))],
+      invoices: subset,
+    });
+  }
+  return groups;
+}
+
 async function lookup(pool, orgId, body, options = {}) {
   if (body?.expected_org_id != null) {
     if (typeof body.expected_org_id !== 'string' || !/^\d{1,20}$/.test(body.expected_org_id)) fail('expected_org_id must be an organisation ID string.');
@@ -446,10 +563,45 @@ async function lookup(pool, orgId, body, options = {}) {
       }
     } catch { /* Bank-reference receipt fallback is best-effort. */ }
   }
+  let combinedReceipt = null;
+  if (statement.direction === 'received' && candidates.length === 0 && !trace.errors.invoices && options.discoverCombined) {
+    try {
+      const combinedGroups = await fetchOpenCombinedInvoiceGroups(pool, orgId, mapping, statement);
+      if (combinedGroups.length) {
+        const combinedMatch = await options.discoverCombined(statement, combinedGroups, policy);
+        if (combinedMatch?.receipt) combinedReceipt = combinedMatch.receipt;
+        if (combinedMatch?.matched_group?.invoices?.length >= 2) {
+          const basis = combinedMatch.receipt ? 'combined_invoice_receipt' : 'combined_invoice_name';
+          const reason = combinedMatch.receipt
+            ? 'combined open invoices sum to exact bank amount and verified via Switchboard payment slip'
+            : 'combined open invoices sum to exact bank amount and payer name matches';
+          candidates = combinedMatch.matched_group.invoices.map(r => ({
+            id: String(r.id),
+            code: r.invoice_code,
+            amount: Number(r.amount),
+            outstanding_minor: r.outstanding_minor,
+            due_on: r.due_on,
+            tenant_name: personOrCompanyName(r) || null,
+            unit_name: r.unit_name,
+            property_name: r.property_name,
+            category: r.category,
+            days_from_date: r.days_from_date,
+            score: 100,
+            kind: 'invoice',
+            review_path: 'create_review',
+            match_basis: basis,
+            combined_group: true,
+            combined_total_minor: statement.amount_minor,
+            reasons: [reason],
+          }));
+        }
+      }
+    } catch { /* Combined-invoice fallback is best-effort. */ }
+  }
   const failures = Object.values(trace.errors).filter(Boolean).length;
   let receipts;
-  if (bankRefReceipt) {
-    receipts = { status: 'complete', items: [bankRefReceipt] };
+  if (bankRefReceipt || combinedReceipt) {
+    receipts = { status: 'complete', items: [bankRefReceipt || combinedReceipt] };
   } else if (options.discoverReceipts && statement.direction === 'received' && !trace.errors.invoices) {
     receipts = await options.discoverReceipts(statement,candidates).catch(() => ({status:'unavailable',items:[]}));
   }
@@ -467,7 +619,8 @@ function envelope(orgId, uiSlug, accountId, mapping, statement, result) {
       currency_id: mapping.currency_id, account_setting_id: mapping.account_setting_id, bank_scope: mapping.fixed_property_ids.length ? 'fixed_properties' :
         mapping.all_properties_incoming && statement.direction === 'received' ? 'all_properties_incoming' : mapping.bank_account_id == null ? 'ledger_history' : 'property_bank', statement: { id_suffix: statement.id_suffix, date: statement.date,
         direction: statement.direction, currency: statement.currency, amount_minor: statement.amount_minor, payee:statement.payee, reference:statement.reference, description:statement.description, identity_incomplete:statement.identity_incomplete } },
-    ...result, ambiguity: result.candidates.length > 1,
+    ...result,
+    ambiguity: result.candidates.length > 1 && !(result.candidates.every(c => c.combined_group === true)),
     capabilities: { read_only: true, live_autofill: false, final_confirmation: 'staff' },
     notices: result.notices || ['Scores rank leads; they are not probabilities or payment confirmation.',
       'Financial leads still require exact gross amounts in the mapped bank/currency; split and partial payments need review.',

@@ -98,7 +98,189 @@ function bankDescription(statement) {
   return description;
 }
 
+async function prepareCombined(pool, orgId, body, options = {}) {
+  const selectedList = Array.isArray(body?.candidates) ? body.candidates : [];
+  if (selectedList.length < 2 || selectedList.length > 5 ||
+      selectedList.some(c => !c || c.kind !== 'invoice' || typeof c.id !== 'string' || !/^\d{1,20}$/.test(c.id))) {
+    fail('Select two or more verified invoices for a combined review.', 400);
+  }
+  const current = await (options.lookup || browser.lookup)(pool, orgId, body, options);
+  if (Object.values(current.source_status).some(s => s !== 'ok')) fail('Financial sources are incomplete. Refresh before preparing a fill.');
+  const matched = selectedList.map(sel => {
+    const hits = current.candidates.filter(c => c.kind === 'invoice' && c.id === sel.id && c.combined_group === true);
+    if (hits.length !== 1) fail('This combined invoice match is no longer available. Look up the bank line again.');
+    return hits[0];
+  });
+  const statement = current.identity.statement;
+  if (statement.direction !== 'received') fail('Combined invoice autofill is only supported for received payments.');
+  const sumMinor = matched.reduce((acc, c) => acc + Number(c.outstanding_minor || 0), 0);
+  if (sumMinor !== statement.amount_minor) fail('The combined invoice balances no longer equal this bank amount.');
+  const tenantNames = new Set(matched.map(c => normal(c.tenant_name)).filter(Boolean));
+  if (tenantNames.size !== 1) fail('Combined invoices must belong to one named tenant.');
+  const contactName = matched[0].tenant_name;
+  const query = body.contact_query == null ? contactName : body.contact_query;
+  if (typeof query !== 'string' || query.trim().length < 2 || query.length > 100) fail('Contact search must be 2–100 characters.', 400);
+
+  const [invRows] = await pool.execute(
+    `SELECT CAST(id AS CHAR) AS id, invoice_code, note FROM invoice
+      WHERE org_id = ? AND deleted_at IS NULL AND id IN (${matched.map(() => '?').join(',')})`,
+    [orgId, ...matched.map(c => c.id)]
+  );
+  const noteById = new Map(invRows.map(r => [r.id, String(r.note || '').trim().replace(/\s+/g, ' ')]));
+  if (noteById.size !== matched.length) fail('One of the invoices changed. Look up the bank line again.');
+
+  const codes = matched.map(c => c.code);
+  const combinedReference = codes.join(' + ').slice(0, 255);
+  const invoiceWhere = codes.map(code => 'InvoiceNumber==' + JSON.stringify(code)).join(' OR ');
+  const bankRefs = [...new Set([...codes, combinedReference])];
+  const bankFilter = bankRefs.map(ref => 'Reference==' + JSON.stringify(ref)).join(' OR ');
+
+  const remote = options.getRemote || xero.xeroApiGet;
+  const controller = new AbortController();
+  const reviewStartedAt = performance.now();
+  const pending = new Map();
+  let failure;
+  const get = async (pool, org, path, params) => {
+    const startedAt = performance.now();
+    const request = { endpoint: path, stage: 'authorization', token_state: 'checking' };
+    pending.set(path, request);
+    try {
+      return await remote(pool, org, path, params, {
+        signal: controller.signal,
+        timeoutMs: 12000,
+        onTokenState: state => { request.token_state = state; },
+        onRequestStart: () => { request.stage = 'xero_api'; },
+      });
+    } catch (error) {
+      failure ??= { ...request, elapsed_ms: Math.round(performance.now() - startedAt), ...upstreamFailure(error) };
+      throw error;
+    } finally {
+      pending.delete(path);
+    }
+  };
+  const list = (response, key) => {
+    if (!Array.isArray(response?.[key])) {
+      failure = { endpoint: '/' + key, stage: 'response_shape' };
+      throw new Error('Xero review settings are unavailable.');
+    }
+    return response[key];
+  };
+  let timer;
+  try {
+    const responses = await Promise.race([Promise.all([
+      get(pool, orgId, '/Accounts', {}),
+      get(pool, orgId, '/TaxRates', {}),
+      get(pool, orgId, '/TrackingCategories', { includeArchived: false }),
+      get(pool, orgId, '/Contacts', { searchTerm: query.trim(), page: 1, pageSize: 100 }),
+      get(pool, orgId, '/Invoices', { where: invoiceWhere }),
+      get(pool, orgId, '/BankTransactions', { where: bankFilter }),
+    ]), new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        failure = { stage: 'deadline', pending: Array.from(pending.values()) };
+        reject(new Error('Xero review deadline exceeded'));
+      }, 12000);
+    })]);
+    const existingInvoices = list(responses[4], 'Invoices')
+      .filter(i => codes.includes(i.InvoiceNumber) && !['DELETED', 'VOIDED'].includes(i.Status));
+    const existingBank = list(responses[5], 'BankTransactions').filter(b =>
+      b.Status !== 'DELETED' &&
+      String(b.BankAccount?.AccountID || '').replace(/-/g, '').toLowerCase() === current.identity.xero_account_id &&
+      bankRefs.includes(b.Reference)
+    );
+    if (existingInvoices.length || existingBank.length) {
+      return {
+        identity: current.identity, expires_at: current.expires_at, path: 'find_and_match',
+        candidate: matched[0], candidates: matched, reference: combinedReference,
+        financial_writes: false, existing_xero_entry: true,
+      };
+    }
+    const accounts = list(responses[0], 'Accounts').filter(a => uuid(a.AccountID) && a.Status === 'ACTIVE' && a.Type !== 'BANK' && a.Code && a.Name)
+      .map(a => ({ id: a.AccountID, code: String(a.Code), name: a.Name, tax_type: a.TaxType || null }));
+    const taxes = list(responses[1], 'TaxRates').filter(t => t.Status === 'ACTIVE' && t.TaxType && t.Name)
+      .map(t => ({ id: t.TaxType, name: t.Name, rate: Number(t.EffectiveRate) })).filter(t => Number.isFinite(t.rate));
+    const tracking = list(responses[2], 'TrackingCategories').filter(t => t.Status === 'ACTIVE' && uuid(t.TrackingCategoryID) && t.Name)
+      .map(t => ({ id: t.TrackingCategoryID, name: t.Name, options: (t.Options || []).filter(o => o.Status === 'ACTIVE' && uuid(o.TrackingOptionID) && o.Name).map(o => ({ id: o.TrackingOptionID, name: o.Name })) }));
+    const contacts = list(responses[3], 'Contacts').filter(c => uuid(c.ContactID) && c.ContactStatus === 'ACTIVE' && c.Name)
+      .map(c => ({ id: c.ContactID, name: c.Name }));
+    const uniqueNames = items => items.filter(a => items.filter(b => normal(b.name) === normal(a.name)).length === 1);
+    const safeContacts = contacts.length < 100 ? uniqueNames(contacts) : [];
+    const safeAccounts = uniqueNames(accounts);
+    const safeTaxes = uniqueNames(taxes);
+    const sameName = safeContacts.filter(c => normal(c.name) === normal(contactName));
+    const property = tracking.filter(t => normal(t.name) === 'property');
+    const propertyCategoryId = property.length === 1 ? property[0].id : null;
+
+    const lines = matched.map(cand => {
+      const note = noteById.get(cand.id) || '';
+      const lineDesc = [cand.code, note || [cand.tenant_name, cand.property_name, cand.unit_name].filter(Boolean).join(' · ')].filter(Boolean).join(' ').slice(0, 1000);
+      const propertyOptions = property.length === 1 ? matchingPropertyOptions(property[0].options, cand.property_name) : [];
+      return {
+        invoice_id: cand.id,
+        code: cand.code,
+        category: cand.category,
+        property_name: cand.property_name,
+        unit_name: cand.unit_name,
+        amount_minor: cand.outstanding_minor,
+        description: lineDesc,
+        property_category_id: propertyCategoryId,
+        property_option_id: propertyOptions.length === 1 ? propertyOptions[0].id : null,
+      };
+    });
+
+    return {
+      identity: current.identity,
+      expires_at: current.expires_at,
+      path: 'create_details_combined',
+      candidate: matched[0],
+      candidates: matched,
+      fields: {
+        date: statement.date,
+        reference: combinedReference,
+        description: combinedReference,
+        amount_minor: statement.amount_minor,
+        currency: statement.currency,
+      },
+      lines,
+      catalogue: {
+        accounts: safeAccounts,
+        taxes: safeTaxes,
+        tracking: tracking.map(t => ({ ...t, options: uniqueNames(t.options) })),
+        contacts: safeContacts,
+      },
+      defaults: {
+        contact_id: sameName.length === 1 ? sameName[0].id : null,
+        property_category_id: propertyCategoryId,
+        property_option_id: lines[0]?.property_option_id || null,
+      },
+      identity_verified: matched.every(c => ['combined_invoice_receipt', 'combined_invoice_name'].includes(c.match_basis)),
+      attachment_source: 'staff_selected_file',
+      financial_writes: false,
+      notices: [
+        `Combined payment split across ${matched.length} Tenafy invoices (${codes.join(' + ')}). Review every line item and property before saving.`,
+      ],
+    };
+  } catch (error) {
+    if (error.reviewError && !failure) throw error;
+    const errorId = randomUUID();
+    console.warn('[xero-fill-review-combined] ' + JSON.stringify({
+      error_id: errorId,
+      review_elapsed_ms: Math.round(performance.now() - reviewStartedAt),
+      ...(failure ?? { stage: 'processing' }),
+    }));
+    const message = failure?.stage === 'deadline'
+      ? 'Xero review settings timed out. Retry shortly.'
+      : 'Could not load verified Xero contacts and settings. Retry.';
+    fail(message + ' Error ID: ' + errorId, 503);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
 async function prepare(pool,orgId,body,options={}) {
+  if (Array.isArray(body?.candidates) && body.candidates.length >= 2) {
+    return prepareCombined(pool, orgId, body, options);
+  }
   const selected=body?.candidate;
   if(!selected || !['invoice','accounting','utility'].includes(selected.kind) || typeof selected.id!=='string' || !/^\d{1,20}$/.test(selected.id)) fail('Select an invoice, utility expense or existing Xero entry to review.',400);
   const current=await (options.lookup||browser.lookup)(pool,orgId,body,options);

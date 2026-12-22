@@ -27,7 +27,9 @@ function validDate(value) {
 }
 
 function parseSlipDate(raw) {
-  const s = String(raw || '').trim();
+  const s = String(raw || '').trim()
+    .replace(/[,\s]+(?:at\s+)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm|hkt|gmt|utc|香港時間))?$/i, '')
+    .trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return validDate(s) ? s : null;
   let m = /^(20\d{2})[年/](\d{1,2})[月/](\d{1,2})日?$/.exec(s);
   if (m) {
@@ -68,7 +70,7 @@ function suggestions(text) {
     const matches = [...new Set([...text.matchAll(regex)].map(match => match[1].trim()))];
     return matches.length === 1 ? matches[0] : null;
   };
-  const statedCurrency = unique(/\b(HKD|USD|EUR|GBP|SGD|JPY|CNY|AUD|CAD|CHF|NZD)\b/gi)?.toUpperCase() || null;
+  const statedCurrency = unique(/\b(HKD|USD|EUR|GBP|SGD|JPY|CNY|AUD|CAD|CHF|NZD)(?=\b|\d)/gi)?.toUpperCase() || null;
   const labelled = [...text.matchAll(/^[ \t]*(?:transfer amount|payment amount|amount paid|amount|轉賬金額|转账金额|付款金額|付款金额|金額|金额)[ \t]*[:：]?(?:[ \t]*\r?\n){0,2}[ \t]*(HK\$|HK0|HKO|港幣|港元|港币|[A-Z]{3}|\$)?[ \t]*([0-9][0-9,.]*)[ \t]*(?:(HK\$|HK0|HKO|港幣|港元|港币|[A-Z]{3}))?[ \t]*$/gim)];
   // Wise's payment receipt repeats the amount in a sentence, for example
   // "We sent 15,000 HKD to ...". The label prevents unrelated totals matching.
@@ -76,10 +78,9 @@ function suggestions(text) {
   const completed = /^[ \t]*transfer completed[ \t]*$/im.test(text);
   const bank = completed ? [...text.matchAll(/^[ \t]*successfully transferred[ \t]+([A-Z]{3})[ \t]+([0-9][0-9,.]*)[ \t]+to(?:[ \t]+\S|[ \t]*\r?$)/gim)] : [];
   const transfers = [...wise.map(match => [match[1], match[2]]), ...bank.map(match => [match[2], match[1]])];
-  // Columnar OCR (e.g. HSBC HK Chinese/English transfer slips) often lists all
-  // left-column labels together followed by all right-column values on separate
-  // lines ("金額\n轉賬日期\n...\n1,180.00 HKD\n2026年12月21日").
-  const hasSlipHeader = /(?:金額|金额|轉賬|转账|amount|transfer|payment|receipt|付款)/i.test(text);
+  // Columnar OCR (e.g. HSBC HK Chinese/English transfer slips & ATM advices)
+  // often lists all left-column labels together followed by right-column values.
+  const hasSlipHeader = /(?:金額|金额|轉賬|转账|amount|transfer|payment|receipt|付款|customer advice)/i.test(text);
   const standaloneAmounts = !labelled.length && !transfers.length && hasSlipHeader
     ? [...text.matchAll(/^[ \t]*(?:(HK\$|HK0|HKO|港幣|港元|港币|HKD|USD|EUR|GBP|SGD|JPY|CNY|AUD|CAD|CHF|NZD)[ \t]*\$?[ \t]*([0-9][0-9,]*(?:\.\d{1,2})?)|([0-9][0-9,]*(?:\.\d{1,2})?)[ \t]*(HK\$|HK0|HKO|港幣|港元|港币|HKD|USD|EUR|GBP|SGD|JPY|CNY|AUD|CAD|CHF|NZD))[ \t]*$/gim)]
       .map(m => [m[2] || m[3], normalizeCurrencyCode(m[1] || m[4])])
@@ -94,13 +95,15 @@ function suggestions(text) {
   const rawAmount = amountValues.length === 1 &&
     amounts.every(v => /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(v)) ? amountValues[0] : null;
   const wiseAmount = wise.length > 0 && !bank.length && wise.every(match => match[2].toUpperCase() === currency);
-  let dateMatches = [...new Set([...text.matchAll(/^[ \t]*(?:transfer date|payment date|transaction date|date|轉賬日期|转账日期|付款日期|交易日期|日期及時間|日期)[ \t]*[:：]?(?:[ \t]*\r?\n){0,2}[ \t]*([^\r\n]+?)[ \t]*$/gim)]
+  let dateMatches = [...new Set([...text.matchAll(/^[ \t]*(?:transfer date|payment date|transaction date|date and time|date|轉賬日期|转账日期|付款日期|交易日期|日期及時間|日期)[ \t]*[:：]?(?:[ \t]*\r?\n){0,2}[ \t]*([^\r\n]+?)[ \t]*$/gim)]
     .map(m => parseSlipDate(m[1]))
     .filter(Boolean))];
   if (!dateMatches.length && hasSlipHeader) {
-    dateMatches = [...new Set([...text.matchAll(/(?:^|\n)[ \t]*(20\d{2}年\d{1,2}月\d{1,2}日)[ \t]*(?=\r?$|\n)/g)]
-      .map(m => parseSlipDate(m[1]))
-      .filter(Boolean))];
+    const standaloneDates = [
+      ...[...text.matchAll(/(?:^|\n)[ \t]*(20\d{2}年\d{1,2}月\d{1,2}日)[ \t]*(?=\r?$|\n)/g)].map(m => m[1]),
+      ...[...text.matchAll(/(?:^|\n)[ \t]*((?:(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day)?[,\s]+)?\d{1,2}(?:st|nd|rd|th)?[\s-]+[A-Za-z]{3,9}[\s-]+20\d{2}(?:[,\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm|hkt|gmt|utc))?)?)[ \t]*(?=\r?$|\n)/gim)].map(m => m[1]),
+    ];
+    dateMatches = [...new Set(standaloneDates.map(parseSlipDate).filter(Boolean))];
   }
   const date = dateMatches.length === 1 ? dateMatches[0] : null;
   let amount = null;

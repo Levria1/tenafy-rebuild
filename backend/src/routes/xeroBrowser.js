@@ -122,6 +122,7 @@ router.post('/prepare-fill', reviewLimiter, async (req,res) => {
     res.json({code:200,data:await fillReview.prepare(req.pool,org,req.body,{
       ...(canDiscover ? {
         discoverByBankRef: (statement, openInvoices) => receiptDiscovery.discoverByBankReference(req.pool, org, statement, openInvoices),
+        discoverCombined: (statement, combinedGroups, policy) => receiptDiscovery.discoverCombinedByReceipt(req.pool, org, statement, combinedGroups, policy),
       } : {}),
     })});
   } catch (err) { error(res,err); }
@@ -154,6 +155,7 @@ router.post('/lookup', async (req, res) => {
       } : {}),
       ...(canDiscover ? {
         discoverByBankRef: (statement, openInvoices) => receiptDiscovery.discoverByBankReference(req.pool, org, statement, openInvoices),
+        discoverCombined: (statement, combinedGroups, policy) => receiptDiscovery.discoverCombinedByReceipt(req.pool, org, statement, combinedGroups, policy),
       } : {}),
       getHistoryScope: () => resolveHistoryScope(req.pool, String(req.user.orgId), getMasterPool()),
       findSlips: (mapping, statement) => slips.candidates(req.pool, String(req.user.orgId), mapping, statement),

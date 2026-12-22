@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { suggestions } = require('../src/services/xeroPaymentSlips');
-const { discover, discoverByBankReference, statementReferenceTokens } = require('../src/services/xeroReceiptDiscovery');
+const { discover, discoverByBankReference, discoverCombinedByReceipt, statementReferenceTokens } = require('../src/services/xeroReceiptDiscovery');
 
 test('suggestions parses multiline Standard Chartered and HSBC receipts including English dates and Hko OCR typos', () => {
   const scbOcr = [
@@ -353,4 +353,118 @@ test('suggestions parses Traditional Chinese HSBC transfer slips and discoverByB
   assert.equal(matched.receipt.message_id, '2d9699e2-c913-4706-9f5a-0c7e7bd439ec');
   assert.equal(matched.receipt.reference_match, true);
   assert.equal(matched.receipt.transfer_reference, 'NC2194458774');
+});
+
+test('suggestions parses HSBC ATM Customer Advice slip and discoverCombinedByReceipt links anonymous ATM transfer to 2+ open invoices', async () => {
+  const atmOcr = [
+    'HSBC',
+    'Customer Advice',
+    'Account No:',
+    'Date and time:',
+    'Transaction:',
+    'Transfer to:',
+    '819-513***-292',
+    '21 Dec 2026 15:48',
+    'Transfer',
+    '741-084602-001',
+    'Account name:',
+    'T**E RESI****E L*D',
+    'Amount:',
+    'HKD16,020.00',
+    'Status:',
+    'Accepted',
+    'Reference:',
+    '5FA5',
+  ].join('\n');
+
+  assert.deepEqual(suggestions(atmOcr), {
+    currency: 'HKD',
+    amount_minor: 1602000,
+    transfer_date: '2026-12-21',
+    payer: null,
+    transfer_reference: null,
+  });
+
+  const statement = {
+    date: '2026-12-21',
+    direction: 'received',
+    currency: 'HKD',
+    amount_minor: 1602000,
+    payee: '',
+    reference: '',
+    description: 'ATM TRANSFER (21DEC26)',
+  };
+  const fakeJpeg = Buffer.concat([Buffer.from('ffd8ffe0', 'hex'), Buffer.alloc(32, 0x44)]);
+  const fakePool = {
+    async execute() { return [[]]; },
+  };
+  const groups = [
+    {
+      tenant_id: '1793328816080784600',
+      contact: {
+        id: '1793328816080784600',
+        first_name: 'Aoife',
+        last_name: 'Kelly',
+        phone: '+852 5429 8350',
+        secondary_phone: null,
+        email: 'aoifekellympa@live.ie',
+        secondary_email: null,
+      },
+      leaseIds: ['111'],
+      invoices: [
+        { id: '1', invoice_code: 'TRIV36043', outstanding_minor: 1600000 },
+        { id: '2', invoice_code: 'TRIV36132', outstanding_minor: 2000 },
+      ],
+    },
+    {
+      tenant_id: '999999',
+      contact: {
+        id: '999999',
+        first_name: 'Someone',
+        last_name: 'Else',
+        phone: '+852 9000 0001',
+        secondary_phone: null,
+        email: 'someone@example.com',
+        secondary_email: null,
+      },
+      leaseIds: ['222'],
+      invoices: [
+        { id: '3', invoice_code: 'TRIV11111', outstanding_minor: 1600000 },
+        { id: '4', invoice_code: 'TRIV22222', outstanding_minor: 2000 },
+      ],
+    },
+  ];
+
+  const res = await discoverCombinedByReceipt(fakePool, '8300127259922432', statement, groups, null, {
+    bypassCache: true,
+    list: async (_org, opts) => {
+      if (opts.senderPhone === '85254298350') {
+        return {
+          items: [{
+            message_id: '3710e4ad-d625-4e6b-8adb-53d2b4fa33eb',
+            attachment_id: '3710e4ad-d625-4e6b-8adb-53d2b4fa33eb',
+            conversation_id: '33a9fdd0-4a27-405e-8c42-209503a33a54',
+            channel: 'whatsapp',
+            type: 'image/jpeg',
+            size: fakeJpeg.length,
+            received_at: '2026-12-21T07:51:36.000Z',
+            name: 'atm.jpeg',
+            sender_phone: '85254298350',
+          }],
+          truncated: false,
+        };
+      }
+      return { items: [], truncated: false };
+    },
+    download: async () => ({
+      file: { buffer: fakeJpeg, mimetype: 'image/jpeg', originalname: 'atm.jpeg' },
+    }),
+    ocr: {
+      extractText: async () => atmOcr,
+    },
+  });
+
+  assert.equal(res.matched_group.tenant_id, '1793328816080784600');
+  assert.equal(res.receipt.message_id, '3710e4ad-d625-4e6b-8adb-53d2b4fa33eb');
+  assert.equal(res.receipt.amount_minor, 1602000);
 });
