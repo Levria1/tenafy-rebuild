@@ -1,4 +1,4 @@
-const { normal } = require('../utils/xeroStatementIdentity');
+const { normal, identityFor, identitySql, tenantNameColumns } = require('../utils/xeroStatementIdentity');
 const { createHash } = require('node:crypto');
 const switchboard = require('./switchboardPaymentSlips');
 const slips = require('./xeroPaymentSlips');
@@ -17,21 +17,59 @@ function phone(value, currency) {
   return currency === 'HKD' && digits.length === 8 ? '852'+digits : digits;
 }
 
-async function contactsFor(pool, org, candidates) {
-  const ids = candidates.filter(c=>c.kind==='invoice' &&
-    ['name','name_and_reference','reference','property_unit','wise_short_name','partial_name','partial_name_and_reference',
-      'remittance_name','remittance_name_and_reference'].includes(c.match_basis)).map(c=>c.id);
-  if (!ids.length) return [];
-  const [contacts] = await pool.execute(`SELECT DISTINCT CAST(t.id AS CHAR) AS id,t.email,t.secondary_email,t.phone
-    FROM invoice i JOIN tenant t ON t.id=i.tenant_id AND t.org_id=i.org_id AND t.deleted_at IS NULL
-    WHERE i.org_id=? AND i.id IN (${ids.map(()=>'?').join(',')}) AND i.deleted_at IS NULL LIMIT 2`,[org,...ids]);
-  if (contacts.length !== 1) return [];
-  const [contact] = contacts;
-  // Linked sessions can be joined to this org only through the verified tenant record.
+async function loadContactWithThreads(pool, contact) {
   const [sessions] = await pool.execute(`SELECT DISTINCT s.external_conversation_id
     FROM chat_session s WHERE s.contact_id=? AND s.channel IN ('email','whatsapp')
-    AND s.external_conversation_id IS NOT NULL ORDER BY s.external_conversation_id LIMIT 5`,[contact.id]);
-  return [{...contact,threads:sessions.map(s=>s.external_conversation_id).filter(id=>uid.test(id||''))}];
+    AND s.external_conversation_id IS NOT NULL ORDER BY s.external_conversation_id LIMIT 5`, [contact.id]);
+  return [{ ...contact, threads: sessions.map(s => s.external_conversation_id).filter(id => uid.test(id || '')) }];
+}
+
+async function contactsFor(pool, org, candidates, statement = null) {
+  const ids = candidates.filter(c=>c.kind==='invoice' &&
+    ['name','name_and_reference','reference','property_unit','wise_short_name','lease_deposit_reference','outside_bank_scope','partial_name','partial_name_and_reference',
+      'remittance_name','remittance_name_and_reference'].includes(c.match_basis)).map(c=>c.id);
+  if (ids.length) {
+    const [contacts] = await pool.execute(`SELECT DISTINCT CAST(t.id AS CHAR) AS id,t.email,t.secondary_email,t.phone
+      FROM invoice i JOIN tenant t ON t.id=i.tenant_id AND t.org_id=i.org_id AND t.deleted_at IS NULL
+      WHERE i.org_id=? AND i.id IN (${ids.map(()=>'?').join(',')}) AND i.deleted_at IS NULL LIMIT 2`,[org,...ids]);
+    if (contacts.length === 1) return loadContactWithThreads(pool, contacts[0]);
+  }
+  // Fallback for combined/partial payments (e.g. Rent + Electricity) where no
+  // single invoice matches the exact bank amount, but the bank statement names
+  // a unique tenant via payee / /ORDP/ / /REMI/.
+  if (statement) {
+    const policy = identityFor(statement);
+    if (policy.payee && !['identity_conflict', 'identity_unreadable'].includes(policy.mode)) {
+      const namePolicy = { ...policy, references: [] };
+      const where = identitySql(namePolicy, {
+        names: tenantNameColumns('t'),
+        partialName: "CONCAT_WS(' ',t.first_name,t.middle_name,t.last_name)",
+      });
+      if (where.sql && where.sql !== '1=0') {
+        const [tenants] = await pool.execute(
+          `SELECT DISTINCT CAST(t.id AS CHAR) AS id,t.email,t.secondary_email,t.phone
+             FROM tenant t
+            WHERE t.org_id=? AND t.deleted_at IS NULL AND (${where.sql})
+            LIMIT 2`,
+          [org, ...where.params]
+        );
+        if (tenants.length === 1) return loadContactWithThreads(pool, tenants[0]);
+      }
+    }
+  }
+  return [];
+}
+
+function statementReferenceTokens(statement) {
+  const tokens = new Set();
+  const ref = normal(statement?.reference);
+  if (ref.length >= 6) tokens.add(ref);
+  const desc = String(statement?.description || '');
+  for (const m of desc.matchAll(/(?:^|\/)(?:EREF|BREF)\/([A-Z0-9-]{6,64})(?=[ \t]*(?:\/|$))/gim)) {
+    const t = normal(m[1]);
+    if (t.length >= 6) tokens.add(t);
+  }
+  return tokens;
 }
 
 function matchingSender(item, contact, currency) {
@@ -67,7 +105,7 @@ function agreesWithBank(extracted, statement) {
 }
 
 async function discover(pool, org, statement, leads, deps = {}) {
-  const [contact] = await (deps.contactsFor || contactsFor)(pool,org,leads);
+  const [contact] = await (deps.contactsFor || contactsFor)(pool,org,leads,statement);
   if (!contact || (!contact.threads.length && !email(contact.email) && !email(contact.secondary_email) && !phone(contact.phone,statement.currency))) {
     return {status:'no_contact',items:[]};
   }
@@ -131,12 +169,13 @@ async function discover(pool, org, statement, leads, deps = {}) {
     const extracted = slips.suggestions(await ocrText(org,file,signal,deps.ocr));
     if (!agreesWithBank(extracted,statement)) return null;
     const {sender_email,sender_phone,...source} = item;
-    const reference = normal(statement.reference);
-    return {...source, ...extracted, reference_match: reference.length >= 6 && normal(extracted.transfer_reference) === reference};
+    const expectedRefs = statementReferenceTokens(statement);
+    const extractedRef = normal(extracted.transfer_reference);
+    return {...source, ...extracted, reference_match: extractedRef.length >= 6 && expectedRefs.has(extractedRef)};
   }));
   const items = results.flatMap(r=>r.status==='fulfilled' && r.value ? [r.value] : []);
   limited ||= results.some(r=>r.status==='rejected');
   return {status:limited ? 'limited' : 'complete',items};
 }
 
-module.exports = { discover, ocrText };
+module.exports = { discover, ocrText, contactsFor };

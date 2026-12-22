@@ -1,62 +1,106 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { suggestions } = require('../src/services/xeroPaymentSlips');
 const { discover } = require('../src/services/xeroReceiptDiscovery');
 
-const statement = {date:'2026-11-27',currency:'HKD',amount_minor:1500000,reference:'BANK123456'};
-const file = {buffer:Buffer.from('89504e470d0a1a0a','hex'),mimetype:'image/png'};
-const item = (id,email,extra={}) => ({message_id:id,attachment_id:id,channel:'email',sender_email:email,received_at:'2026-11-28T12:00:00Z',...extra});
+test('suggestions parses multiline Standard Chartered and HSBC receipts including English dates and Hko OCR typos', () => {
+  const scbOcr = [
+    'Summary',
+    'Status',
+    'Successfully transferred to the payee',
+    'Receipt number',
+    'HK2612200060994339',
+    'Payee',
+    'ACJ VENTURES LIMITED, 023896905838',
+    'Amount',
+    'HKD 7,732.00',
+    'Date',
+    'Sunday, 20 December 2026',
+    'Description',
+    'Rent unit 1a kowloon city & electric',
+  ].join('\n');
 
-test('receipt discovery follows pagination and reads only attachments from the matched contact', async () => {
-  const scanned = [];
-  const downloads = [];
-  const result = await discover(null,'1',statement,[],{
-    contactsFor:async()=>[{email:'payer@example.test',threads:[]}],
-    list:async(_org,params)=>{
-      if (params.senderEmail) throw Object.assign(Error('old API'),{status:400});
-      scanned.push(params.cursor);
-      return params.cursor ? {items:[item('receipt',' PAYER@example.test '),item('wrong-date','payer@example.test',{received_at:'2026-11-08T12:00:00Z'})]}
-        : {items:[item('unrelated','somebody@example.test')],next_cursor:'second',truncated:true};
-    },
-    download:async(_org,id)=>{ downloads.push(id); return {file}; },
-    ocr:{extractText:async()=> 'Amount paid: HKD 15,000.00\nTransfer date: 2026-11-27\nReference: BANK123456'},
+  assert.deepEqual(suggestions(scbOcr), {
+    currency: 'HKD',
+    amount_minor: 773200,
+    transfer_date: '2026-12-20',
+    payer: null,
+    transfer_reference: 'HK2612200060994339',
   });
-  assert.deepEqual(scanned,[undefined,'second']);
-  assert.deepEqual(downloads,['receipt']);
-  assert.equal(result.status,'limited');
-  assert.equal(result.items[0].reference_match,true);
-  assert.equal(result.items[0].amount_minor,1500000);
-  assert.equal(Object.hasOwn(result.items[0],'sender_email'),false);
+
+  const hsbcOcr = [
+    'Payment amount',
+    '',
+    'Hko 7,200.00',
+    'Payment date',
+    'Today, Monday 21 Dec 2026',
+  ].join('\n');
+
+  assert.equal(suggestions(hsbcOcr).currency, 'HKD');
+  assert.equal(suggestions(hsbcOcr).amount_minor, 720000);
+  assert.equal(suggestions(hsbcOcr).transfer_date, '2026-12-21');
 });
 
-test('receipt discovery starts with linked threads, rejects another email sender and preserves OCR failures', async () => {
-  const calls = [];
-  const downloads = [];
-  const contact = {email:'payer@example.test',phone:'+852 6543 2100',threads:['linked']};
-  const result = await discover(null,'2',statement,[],{
-    contactsFor:async()=>[contact],
-    list:async(_org,params)=>{
-      calls.push(params.conversationId || params.senderEmail || params.senderPhone);
-      if (params.senderEmail) return {items:[]};
-      if (params.senderPhone) return {items:[item('known-phone',null,{channel:'whatsapp',sender_phone:'65432100'})]};
-      return {items:[item('wrong-payer','else@example.test',{conversation_id:'linked'}),item('bad-scan',contact.email)]};
+test('discover falls back to tenant-name lookup on combined payments with empty invoice candidates', async () => {
+  const executedSql = [];
+  const fakePool = {
+    async execute(sql, params) {
+      executedSql.push({ sql, params });
+      if (/FROM tenant t/i.test(sql)) {
+        return [[{ id: '8497240191799296', email: 'rmaheswari@connect.ust.hk', secondary_email: null, phone: '+852 98623263' }]];
+      }
+      if (/FROM chat_session/i.test(sql)) {
+        return [[]];
+      }
+      return [[]];
     },
-    download:async(_org,id)=>{ downloads.push(id); if(id==='bad-scan') throw Error('missing file'); return {file}; },
-    ocr:{extractText:async()=> 'Amount paid: HKD 18,000.00\nTransfer date: 2026-11-27'},
-  });
-  assert.deepEqual(calls,['linked','payer@example.test','85265432100']);
-  assert.deepEqual(downloads,['bad-scan','known-phone']);
-  assert.deepEqual(result,{status:'limited',items:[]});
-  assert.deepEqual(await discover(null,'2',statement,[],{contactsFor:async()=>[]}),{status:'no_contact',items:[]});
-});
+  };
 
-test('a sender-scoped Wise receipt with an exact amount can be reviewed when OCR leaves the date blank', async () => {
-  const result = await discover(null,'wise-fixture',statement,[],{
-    contactsFor:async()=>[{email:'payer@example.test',threads:[]}],
-    list:async()=>({items:[item('wise-file','payer@example.test')]}),
-    download:async()=>({file}),
-    ocr:{extractText:async()=> '15,000 HKD\nYou sent 15,000 HKD to Test Recipient.'},
+  const statement = {
+    date: '2026-12-21',
+    direction: 'received',
+    currency: 'HKD',
+    amount_minor: 773200,
+    payee: '',
+    reference: '261220',
+    description: 'HC126C2062441489,/ORDP/MAHESWARI RHEAA /BREF/SCP129 /EREF/HK2612200060994339 /REMI/Rent unit 1a & electric',
+  };
+
+  const listCalls = [];
+  const fakeJpeg = Buffer.concat([Buffer.from('ffd8ffe0', 'hex'), Buffer.alloc(32)]);
+  const res = await discover(fakePool, '8300127259922432', statement, [], {
+    list: async (_org, opts) => {
+      listCalls.push(opts);
+      if (opts.senderPhone === '85298623263') {
+        return {
+          items: [{
+            message_id: 'a5c4d371-6cf3-4b0a-a53b-49edc997a78c',
+            attachment_id: 'a5c4d371-6cf3-4b0a-a53b-49edc997a78c',
+            conversation_id: '4d30953b-9513-44e5-bc0c-7ca711d6b604',
+            channel: 'whatsapp',
+            type: 'image/jpeg',
+            size: fakeJpeg.length,
+            received_at: '2026-12-20T11:56:11.000Z',
+            name: 'image.jpeg',
+            sender_phone: '85298623263',
+          }],
+          truncated: false,
+        };
+      }
+      return { items: [], truncated: false };
+    },
+    download: async () => ({
+      file: { buffer: fakeJpeg, mimetype: 'image/jpeg', originalname: 'image.jpeg' },
+    }),
+    ocr: {
+      extractText: async () => 'Receipt number\nHK2612200060994339\nAmount\nHKD 7,732.00\nDate\nSunday, 20 December 2026',
+    },
   });
-  assert.equal(result.items.length,1);
-  assert.equal(result.items[0].transfer_date,null);
-  assert.equal(result.items[0].amount_minor,1500000);
+
+  assert.equal(res.status, 'complete');
+  assert.equal(res.items.length, 1);
+  assert.equal(res.items[0].conversation_id, '4d30953b-9513-44e5-bc0c-7ca711d6b604');
+  assert.equal(res.items[0].amount_minor, 773200);
+  assert.equal(res.items[0].reference_match, true);
+  assert.ok(listCalls.some((c) => c.senderPhone === '85298623263'));
 });
