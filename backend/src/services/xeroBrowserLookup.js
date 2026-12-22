@@ -7,6 +7,7 @@ const utilityHistory = require('./xeroUtilityHistory');
 
 const fail = (message, status = 400) => { throw Object.assign(new Error(message), { status }); };
 const UUID = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const configuredScopes = value => String(value || '').split(',').map(entry=>entry.trim()).filter(Boolean);
 function normalizeAccountId(value) {
   if (typeof value !== 'string' || !UUID.test(value)) fail('A valid Xero bank-account ID is required.');
   return value.replace(/-/g, '').toLowerCase();
@@ -80,12 +81,21 @@ async function resolveMapping(pool, orgId, uiSlug, accountId, statement, options
     catch { return false; }
   });
   if (matches.length !== 1) fail('Configure one unambiguous Tenafy currency record for this bank.', 409);
+  const key = `${orgId}:${accountId}`;
+  const propertyPrefix = key + ':';
+  const fixedPropertyIds = [...new Set(configuredScopes(process.env.XERO_BROWSER_FIXED_PROPERTY_SCOPES)
+    .filter(entry=>entry.startsWith(propertyPrefix)).map(entry=>entry.slice(propertyPrefix.length)))];
+  if (fixedPropertyIds.some(id=>!/^\d{1,20}$/.test(id))) fail('The fixed property scope for this bank is invalid.', 503);
   return { ...mapping, currency_id: String(matches[0].id), bank_account_id: mapping.bank_account_id == null ? null : String(mapping.bank_account_id), xero_account_id: accountId,
     account_setting_id: String(mapping.tenafy_account_setting_id),
-    all_properties_incoming: `${orgId}:${accountId}` === process.env.XERO_BROWSER_ALL_PROPERTIES_INCOMING };
+    fixed_property_ids: fixedPropertyIds,
+    all_properties_incoming: !fixedPropertyIds.length && configuredScopes(process.env.XERO_BROWSER_ALL_PROPERTIES_INCOMING).includes(key) };
 }
 
 function propertyScopeFor(mapping, statement) {
+  if (mapping.fixed_property_ids?.length) {
+    return { sql: `p.id IN (${mapping.fixed_property_ids.map(()=>'?').join(',')})`, params: mapping.fixed_property_ids };
+  }
   const bank = mapping.bank_account_id;
   if (mapping.all_properties_incoming && statement.direction === 'received') return { sql: '1=1', params: [] };
   if (bank != null) return { sql: `p.bank_account_id=?`, params: [bank] };
@@ -112,6 +122,13 @@ function wiseShortNameHint(policy, statement) {
   return [...hint,...words];
 }
 
+function processorDepositHint(policy, statement) {
+  if (policy.mode !== 'name_and_reference' || statement.direction !== 'received' ||
+      !identity.isPaymentProcessor(policy.payee) || policy.references.length !== 1) return null;
+  const match = statement.description.match(/\/REMI\/Deposit\s+(?:Flat|Unit)\s+(\d{1,4}[A-Z]{0,3})\s+(LEA[\s#:-]*\d+)\s*(?=\/|$)/i);
+  return match && identity.normal(match[2]) === policy.references[0] ? match[1] : null;
+}
+
 function sourcesFor(mapping, statement) {
   const { bank_account_id: bank, account_setting_id: account, currency_id: currency } = mapping;
   const wide = mapping.all_properties_incoming && statement.direction === 'received';
@@ -129,13 +146,25 @@ function sourcesFor(mapping, statement) {
       // An account that accepts every property must never produce amount-only invoice leads.
       if (wide && policy.mode === 'amount_only' && !hint) return [];
       const unitSql = "LOWER(TRIM(p.display_name))=LOWER(?) AND LOWER(TRIM(u.name))=LOWER(?) AND LOWER(c.name) REGEXP '(^|[[:space:]])rent(al)?([[:space:]]|$)'";
-      const gate = hint ? {sql:unitSql,params:hint} : identity.identitySql(policy,{
+      const primaryGate = hint ? {sql:unitSql,params:hint} : identity.identitySql(policy,{
         names, references:['i.invoice_code'],
         partialName:"CASE WHEN COALESCE(t.type,0)<>1 THEN CONCAT_WS(' ',t.first_name,t.middle_name,t.last_name) END",
       });
+      const additionalGate = !hint && policy.payee ? identity.identitySql(policy,{
+        names: identity.tenantNameColumns('at'),
+        references:['i.invoice_code'],
+        partialName:"CASE WHEN COALESCE(at.type,0)<>1 THEN CONCAT_WS(' ',at.first_name,at.middle_name,at.last_name) END",
+      }) : null;
+      const gate = additionalGate && additionalGate.sql && additionalGate.sql !== '1=0'
+        ? {
+          sql: `((${primaryGate.sql}) OR (i.leasing_id IS NOT NULL AND EXISTS (SELECT 1 FROM leasing_additional_tenant lat JOIN tenant at ON at.id=lat.tenant_id AND at.org_id=i.org_id AND at.deleted_at IS NULL WHERE lat.leasing_id=i.leasing_id AND (${additionalGate.sql}))))`,
+          params: [...primaryGate.params, ...additionalGate.params],
+        }
+        : primaryGate;
       const load = async (filter, unique) => {
         const [rows] = await pool.execute(`SELECT i.id, i.invoice_code, i.amount, i.amount-${paid} AS outstanding,
         DATE_FORMAT(i.due_on,'%Y-%m-%d') AS due_on, DATEDIFF(i.due_on,?) AS days_from_date,
+        i.leasing_id,
         t.first_name,t.middle_name,t.last_name,t.company_name,t.type, u.name AS unit_name,
         p.display_name AS property_name, c.name AS category
         FROM invoice i
@@ -166,7 +195,37 @@ function sourcesFor(mapping, statement) {
           AND LOWER(TRIM(t.last_name))=LOWER(?)`,
         params:short,
       },true);
-      return rows.map(r => ({ ...(hint ? {_property_unit:true} : {}), ...(short ? {_wise_short_name:true} : {}), _identity_names:identity.candidateNames(r), _identity_company:Number(r.type)===1, id: String(r.id), code: r.invoice_code, amount: Number(r.amount),
+      const depositUnit = !rows.length && processorDepositHint(policy,statement);
+      if (depositUnit) {
+        rows = await load({
+          sql:`LOWER(TRIM(u.name)) IN (LOWER(?),LOWER(CONCAT('Flat ',?)),LOWER(CONCAT('Unit ',?)))
+            AND LOWER(c.name) REGEXP '(^|[[:space:]])deposit([[:space:]]|$)'
+            AND EXISTS (SELECT 1 FROM leasing l WHERE l.id=i.leasing_id AND l.deleted_at IS NULL
+              AND l.tenant_id=i.tenant_id AND l.unit_id=i.unit_id AND REGEXP_LIKE(l.lease_no,?,'i'))`,
+          params:[depositUnit,depositUnit,depositUnit,policy.reference_pattern],
+        },true);
+      }
+      const extraNamesByLease = new Map();
+      const matchedLeaseIds = [...new Set(rows.map(r => r.leasing_id).filter(Boolean).map(String))];
+      if (matchedLeaseIds.length) {
+        try {
+          const [addRows] = await pool.execute(
+            `SELECT CAST(lat.leasing_id AS CHAR) AS leasing_id, at.first_name, at.middle_name, at.last_name, at.company_name, at.type
+               FROM leasing_additional_tenant lat
+               JOIN tenant at ON at.id=lat.tenant_id AND at.org_id=? AND at.deleted_at IS NULL
+              WHERE lat.leasing_id IN (${matchedLeaseIds.map(()=>'?').join(',')})`,
+            [orgId, ...matchedLeaseIds]
+          );
+          for (const a of addRows) {
+            const list = extraNamesByLease.get(a.leasing_id) || [];
+            list.push(...identity.candidateNames(a));
+            extraNamesByLease.set(a.leasing_id, list);
+          }
+        } catch { /* Optional when leasing_additional_tenant is absent in minimal mocks. */ }
+      }
+      return rows.map(r => ({ ...(hint ? {_property_unit:true} : {}),
+        ...(depositUnit ? {_lease_deposit_reference:true} : short ? {_wise_short_name:true} : {}),
+        _identity_names:[...new Set([...identity.candidateNames(r), ...(extraNamesByLease.get(String(r.leasing_id || '')) || [])])], _identity_company:Number(r.type)===1, id: String(r.id), code: r.invoice_code, amount: Number(r.amount),
         outstanding_minor: decimalMinor(r.outstanding, statement.digits), due_on: r.due_on,
         tenant_name: personOrCompanyName(r) || null, unit_name: r.unit_name, property_name: r.property_name,
         category: r.category, days_from_date: r.days_from_date }));
@@ -188,17 +247,19 @@ function sourcesFor(mapping, statement) {
     },
     async fetchAccounting(pool, orgId, row) {
       const gate = identity.identitySql(policy,{names,references:['a.transaction_code','a.xero_transaction_id','a.note']});
+      const scope = mapping.fixed_property_ids?.length ? property :
+        bank != null ? {sql:'p.bank_account_id=?',params:[bank]} : {sql:'1=1',params:[]};
       const [rows] = await pool.execute(`SELECT a.id,a.xero_transaction_id,a.transaction_code,a.note,
         DATE_FORMAT(a.payment_date,'%Y-%m-%d') AS payment_date,
         t.first_name,t.middle_name,t.last_name,t.company_name,t.type,c.name AS category
         FROM accounting a
-        JOIN property p ON p.id=a.property_id AND p.org_id=a.org_id AND p.deleted_at IS NULL ${bank != null ? 'AND p.bank_account_id=?' : ''}
+        JOIN property p ON p.id=a.property_id AND p.org_id=a.org_id AND p.deleted_at IS NULL AND ${scope.sql}
         LEFT JOIN tenant t ON t.id=a.tenant_id AND t.org_id=a.org_id AND t.deleted_at IS NULL
         LEFT JOIN category_setting c ON c.id=a.category AND c.org_id=a.org_id
         WHERE a.org_id=? AND a.deleted_at IS NULL AND a.account_setting_id=? AND a.currency_id=?
           AND UPPER(TRIM(a.currency_type))=? AND a.type=? AND a.amount=? AND ${gate.sql}
         ORDER BY ABS(DATEDIFF(a.payment_date,?)),a.id LIMIT 10`,
-      [...(bank != null ? [bank] : []), orgId, account, currency, statement.currency, row.direction === 'received' ? 0 : 1, statement.amount, ...gate.params, row.date]);
+      [...scope.params, orgId, account, currency, statement.currency, row.direction === 'received' ? 0 : 1, statement.amount, ...gate.params, row.date]);
       return rows.map(r => ({ _identity_names:identity.candidateNames(r), _identity_reference:r.note, id: String(r.id), xero_transaction_id: r.xero_transaction_id || null,
         transaction_code: r.transaction_code, payment_date: r.payment_date, category: r.category,
         tenant_name: personOrCompanyName(r) || null, note: String(r.note || '').slice(0, 300) }));
@@ -224,6 +285,45 @@ async function searchHistory(pool, orgId, body, options = {}) {
   const mapping = await resolveMapping(pool, orgId, uiSlug, accountId, statement, options);
   const evidence = await copiedEvidence(pool, orgId, mapping, statement, { scope: await historyScope(options), cursor: body?.cursor, lookbackDays: body?.lookback_days });
   return envelope(orgId, uiSlug, accountId, mapping, statement, { candidates: [], evidence, status: 'evidence', source_status: {} });
+}
+
+async function fetchOpenExactAmountInvoices(pool, orgId, mapping, statement) {
+  const paid = `(SELECT COALESCE(SUM(al.amount),0) FROM accounting_line al
+    JOIN accounting a ON a.id=al.accounting_id AND a.org_id=i.org_id AND a.deleted_at IS NULL
+    WHERE al.invoice_code=i.invoice_code AND al.deleted_at IS NULL)`;
+  const runScoped = async (scope) => {
+    const [rows] = await pool.execute(
+      `SELECT i.id, i.invoice_code, i.amount, i.amount-${paid} AS outstanding,
+              DATE_FORMAT(i.due_on,'%Y-%m-%d') AS due_on, DATEDIFF(i.due_on,?) AS days_from_date,
+              CAST(i.tenant_id AS CHAR) AS tenant_id, CAST(i.leasing_id AS CHAR) AS leasing_id,
+              t.first_name, t.middle_name, t.last_name, t.company_name, t.type,
+              t.email, t.secondary_email, t.phone, t.secondary_phone,
+              u.name AS unit_name, p.display_name AS property_name, c.name AS category
+         FROM invoice i
+         JOIN property p ON p.id=i.property_id AND p.org_id=i.org_id AND p.deleted_at IS NULL AND ${scope.sql}
+         LEFT JOIN unit u ON u.id=i.unit_id AND u.property_id=p.id
+         LEFT JOIN tenant t ON t.id=i.tenant_id AND t.org_id=i.org_id AND t.deleted_at IS NULL
+         LEFT JOIN category_setting c ON c.id=i.category AND c.org_id=i.org_id
+        WHERE i.org_id=? AND i.deleted_at IS NULL AND i.status IN (0,2)
+          AND i.currency_id=? AND i.type=0 AND i.amount=?
+          AND NOT EXISTS (SELECT 1 FROM accounting_line other_line
+            JOIN accounting other_payment ON other_payment.id=other_line.accounting_id
+              AND other_payment.org_id=i.org_id AND other_payment.deleted_at IS NULL
+            WHERE other_line.invoice_code=i.invoice_code AND other_line.deleted_at IS NULL
+              AND (other_payment.currency_id IS NULL OR other_payment.currency_id<>i.currency_id
+                OR other_payment.currency_type IS NULL OR UPPER(TRIM(other_payment.currency_type))<>?))
+        HAVING outstanding=?
+        ORDER BY ABS(days_from_date), i.id
+        LIMIT 12`,
+      [statement.date, ...scope.params, orgId, mapping.currency_id, statement.amount, statement.currency, statement.amount]
+    );
+    return rows;
+  };
+  let rows = await runScoped(propertyScopeFor(mapping, statement));
+  if (!rows.length && !mapping.all_properties_incoming && !mapping.fixed_property_ids?.length) {
+    rows = await runScoped({ sql: '1=1', params: [] });
+  }
+  return rows;
 }
 
 async function lookup(pool, orgId, body, options = {}) {
@@ -262,12 +362,14 @@ async function lookup(pool, orgId, body, options = {}) {
   ]);
   const trace = traced.rows[0];
   const policy = identity.identityFor(statement);
-  const candidates = [
+  let candidates = [
     ...trace.invoices.map(c => ({ ...c, kind: 'invoice', review_path: 'create_review' })),
     ...trace.leases.map(c => ({ ...c, kind: 'lease', review_path: 'staff_review' })),
     ...trace.accounting.map(c => ({ ...c, kind: 'accounting', review_path: c.xero_transaction_id ? 'find_and_match_review' : 'staff_review' })),
-  ].filter(c=>c._property_unit || c._wise_short_name || identity.matchesCandidate(policy,c)).map(c=>{
-    const {_identity_names,_identity_reference,_identity_company,_property_unit,_wise_short_name,...publicCandidate}=c;
+  ].filter(c=>c._property_unit || c._wise_short_name || c._lease_deposit_reference || identity.matchesCandidate(policy,c)).map(c=>{
+    const {_identity_names,_identity_reference,_identity_company,_property_unit,_wise_short_name,_lease_deposit_reference,...publicCandidate}=c;
+    if (_lease_deposit_reference) return {...publicCandidate,match_basis:'lease_deposit_reference',
+      reasons:['bank memo names the exact lease and unit, with one open deposit invoice at the full balance; review before filling']};
     if (_property_unit) return {...publicCandidate,match_basis:'property_unit', review_path:'create_review',
       reasons:['exact property and unit, with one open invoice at this balance; confirm payer']};
     if (_wise_short_name) return {...publicCandidate,match_basis:'wise_short_name',
@@ -279,11 +381,79 @@ async function lookup(pool, orgId, body, options = {}) {
       : nameMatch === 'remittance' ? 'payer name words match remittance text' : 'payer/payee name matches';
     return {...publicCandidate,match_basis:matchBasis,reasons:[...c.reasons,...(policy.payee?[nameReason]:[]),...(policy.references.length?['reference matches']:[])]};
   }).sort((a, b) => Number(a.match_basis.startsWith('partial_')) - Number(b.match_basis.startsWith('partial_')) || b.score - a.score || a.id.localeCompare(b.id));
+  const available = !mapping.all_properties_incoming && !mapping.fixed_property_ids.length && statement.direction==='received' &&
+    candidates.length===0 && Object.values(trace.errors).every(value=>!value) &&
+    ['name','reference','name_and_reference'].includes(policy.mode);
+  let widened = false;
+  if (body?.all_properties_fallback===true && available) {
+    const scope = {...mapping,all_properties_incoming:true};
+    widened = true;
+    try {
+      const invoices = await sourcesFor(scope,statement).fetchInvoices(pool,orgId,statement);
+      const exact = [];
+      const partial = [];
+      for (const invoice of invoices) {
+        if (invoice.outstanding_minor !== statement.amount_minor) continue;
+        const candidate = {...invoice,kind:'invoice'};
+        const nameMatch = policy.payee && identity.candidateNameMatch(policy,candidate);
+        const referenceMatch = policy.references.includes(identity.normal(invoice.code));
+        if (invoice._lease_deposit_reference || (identity.matchesCandidate(policy,candidate) && (nameMatch==='exact' || referenceMatch))) {
+          exact.push(invoice);
+        } else if (nameMatch==='partial' && identity.matchesCandidate(policy,candidate)) {
+          partial.push(invoice);
+        }
+      }
+      // The invoice query returns at most ten rows. A full page cannot
+      // establish that a partial-name candidate is unique.
+      const usePartial = !exact.length && partial.length===1 && invoices.length<10;
+      candidates = (usePartial ? partial : exact).map(invoice=>{
+        const {_identity_names,_identity_company,_property_unit,_wise_short_name,_lease_deposit_reference,...candidate}=invoice;
+        return {...candidate,kind:'invoice',review_path:'create_review',match_basis:usePartial?'partial_name':'outside_bank_scope',
+          reasons:[usePartial?'exact open balance and partial payer name · confirm the payer and invoice':
+            'exact open balance and payer, invoice or lease reference · outside the bank’s usual properties']};
+      });
+    } catch {
+      trace.errors.invoices = true;
+    }
+  }
+  let bankRefReceipt = null;
+  if (statement.direction === 'received' && candidates.length === 0 && !trace.errors.invoices && options.discoverByBankRef) {
+    try {
+      const openExact = await fetchOpenExactAmountInvoices(pool, orgId, mapping, statement);
+      if (openExact.length) {
+        const refMatch = await options.discoverByBankRef(statement, openExact);
+        if (refMatch?.receipt) bankRefReceipt = refMatch.receipt;
+        if (refMatch?.matched_invoice_ids?.length) {
+          const matchedSet = new Set(refMatch.matched_invoice_ids.map(String));
+          candidates = openExact.filter(r => matchedSet.has(String(r.id))).map(r => ({
+            id: String(r.id),
+            code: r.invoice_code,
+            amount: Number(r.amount),
+            outstanding_minor: decimalMinor(r.outstanding, statement.digits),
+            due_on: r.due_on,
+            tenant_name: personOrCompanyName(r) || null,
+            unit_name: r.unit_name,
+            property_name: r.property_name,
+            category: r.category,
+            days_from_date: r.days_from_date,
+            score: 100,
+            kind: 'invoice',
+            review_path: 'create_review',
+            match_basis: 'bank_reference_receipt',
+            reasons: ['exact bank reference, currency and amount verified on Switchboard payment slip'],
+          }));
+        }
+      }
+    } catch { /* Bank-reference receipt fallback is best-effort. */ }
+  }
   const failures = Object.values(trace.errors).filter(Boolean).length;
-  const receipts = options.discoverReceipts && statement.direction === 'received' && !trace.errors.invoices
-    ? await options.discoverReceipts(statement,candidates).catch(() => ({status:'unavailable',items:[]}))
-    : undefined;
-  return envelope(orgId, uiSlug, accountId, mapping, statement, { candidates, evidence, ...(slips ? { slips } : {}), ...(receipts ? { receipt_discovery:receipts } : {}), matching:{mode:policy.mode,payee:policy.payee,references:policy.references,amount_only_fallback:policy.mode==='amount_only'},
+  let receipts;
+  if (bankRefReceipt) {
+    receipts = { status: 'complete', items: [bankRefReceipt] };
+  } else if (options.discoverReceipts && statement.direction === 'received' && !trace.errors.invoices) {
+    receipts = await options.discoverReceipts(statement,candidates).catch(() => ({status:'unavailable',items:[]}));
+  }
+  return envelope(orgId, uiSlug, accountId, mapping, statement, { candidates, evidence, ...(slips ? { slips } : {}), ...(receipts ? { receipt_discovery:receipts } : {}), all_properties_available:available, all_properties_searched:widened, matching:{mode:policy.mode,payee:policy.payee,references:policy.references,amount_only_fallback:policy.mode==='amount_only'},
     status: failures === 3 ? 'unavailable' : failures ? 'partial' : candidates.length ? 'leads' : policy.mode !== 'amount_only' ? 'no_identity_match' : 'no_financial_lead',
     source_status: Object.fromEntries(Object.entries(trace.errors).map(([k, v]) => [k, v ? 'unavailable' : 'ok'])) });
 }
@@ -294,7 +464,8 @@ function envelope(orgId, uiSlug, accountId, mapping, statement, result) {
     version: 1, proposal_key: `${orgId}:${accountId}:${statement.id_suffix}`,
     issued_at: issued.toISOString(), expires_at: new Date(issued.getTime() + 5 * 60000).toISOString(),
     identity: { org_id: String(orgId), ui_org_slug: uiSlug, xero_account_id: accountId, bank_account_id: mapping.bank_account_id,
-      currency_id: mapping.currency_id, account_setting_id: mapping.account_setting_id, bank_scope: mapping.all_properties_incoming && statement.direction === 'received' ? 'all_properties_incoming' : mapping.bank_account_id == null ? 'ledger_history' : 'property_bank', statement: { id_suffix: statement.id_suffix, date: statement.date,
+      currency_id: mapping.currency_id, account_setting_id: mapping.account_setting_id, bank_scope: mapping.fixed_property_ids.length ? 'fixed_properties' :
+        mapping.all_properties_incoming && statement.direction === 'received' ? 'all_properties_incoming' : mapping.bank_account_id == null ? 'ledger_history' : 'property_bank', statement: { id_suffix: statement.id_suffix, date: statement.date,
         direction: statement.direction, currency: statement.currency, amount_minor: statement.amount_minor, payee:statement.payee, reference:statement.reference, description:statement.description, identity_incomplete:statement.identity_incomplete } },
     ...result, ambiguity: result.candidates.length > 1,
     capabilities: { read_only: true, live_autofill: false, final_confirmation: 'staff' },

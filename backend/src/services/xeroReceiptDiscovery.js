@@ -7,6 +7,7 @@ const vision = require('./visionClient');
 const uid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const dayMs = 86400000;
 const textCache = new Map();
+const bankRefCache = new Map();
 
 function email(value) {
   return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim()) ? value.trim().toLowerCase() : '';
@@ -91,18 +92,57 @@ async function loadContactWithThreads(pool, org, contact, leaseIds = []) {
     contactIds
   );
 
+  const threadIds = new Set(sessions.map(s => s.external_conversation_id).filter(id => uid.test(id || '')));
+
+  // Also check unlinked Switchboard sessions (contact_id IS NULL) matching any
+  // collected phone suffix (last 8 digits) or the contact's full name.
+  if (threadIds.size < 5) {
+    const phoneSuffixes = [...new Set(phones.flatMap(splitPhoneValues)
+      .map(v => String(v || '').replace(/\D/g, '').slice(-8))
+      .filter(d => d.length === 8))].slice(0, 8);
+    const fullName = [contact.first_name, contact.last_name].map(s => String(s || '').trim()).filter(Boolean).join(' ');
+    const conds = [];
+    const params = [];
+    if (phoneSuffixes.length) {
+      conds.push(`RIGHT(REGEXP_REPLACE(COALESCE(s.viewer_phone, s.channel_user_id, ''), '[^0-9]', ''), 8) IN (${phoneSuffixes.map(() => '?').join(',')})`);
+      params.push(...phoneSuffixes);
+    }
+    if (fullName.length >= 4) {
+      conds.push(`LOWER(COALESCE(s.viewer_name, '')) LIKE LOWER(?)`);
+      params.push(`%${fullName}%`);
+    }
+    if (conds.length) {
+      try {
+        const [unlinked] = await pool.execute(
+          `SELECT DISTINCT s.external_conversation_id
+             FROM chat_session s
+            WHERE s.contact_id IS NULL
+              AND s.channel IN ('email','whatsapp')
+              AND s.external_conversation_id IS NOT NULL
+              AND (${conds.join(' OR ')})
+            ORDER BY s.id DESC
+            LIMIT 5`,
+          params
+        );
+        for (const s of unlinked) {
+          if (uid.test(s.external_conversation_id || '')) threadIds.add(s.external_conversation_id);
+        }
+      } catch { /* Optional fallback when chat_session schema differs in tests. */ }
+    }
+  }
+
   return [{
     ...contact,
     emails,
     phones,
-    threads: sessions.map(s => s.external_conversation_id).filter(id => uid.test(id || '')),
+    threads: [...threadIds].slice(0, 8),
   }];
 }
 
 async function contactsFor(pool, org, candidates, statement = null) {
   const ids = candidates.filter(c=>c.kind==='invoice' &&
     ['name','name_and_reference','reference','property_unit','wise_short_name','lease_deposit_reference','outside_bank_scope','partial_name','partial_name_and_reference',
-      'remittance_name','remittance_name_and_reference'].includes(c.match_basis)).map(c=>c.id);
+      'remittance_name','remittance_name_and_reference','bank_reference_receipt'].includes(c.match_basis)).map(c=>c.id);
   if (ids.length) {
     const [rows] = await pool.execute(
       `SELECT DISTINCT CAST(t.id AS CHAR) AS id, t.email, t.secondary_email, t.phone, t.secondary_phone,
@@ -151,14 +191,43 @@ async function contactsFor(pool, org, candidates, statement = null) {
 
 function statementReferenceTokens(statement) {
   const tokens = new Set();
-  const ref = normal(statement?.reference);
-  if (ref.length >= 6) tokens.add(ref);
+  const addRef = raw => {
+    const cleaned = String(raw || '').trim().toUpperCase()
+      .replace(/\(\d{2}[A-Z]{3}\d{2}\)$/, '')
+      .replace(/\.{2,}$/, '')
+      .trim();
+    if (!cleaned || /^(?:TRIV|INV|BILL|RCPT|LEASE)\d/i.test(cleaned)) return;
+    const norm = normal(cleaned);
+    if (norm.length >= 6 && /[a-z]/i.test(norm) && /\d/.test(norm)) tokens.add(norm);
+  };
+  for (const part of String(statement?.reference || '').split(/[\s,;]+/)) addRef(part);
   const desc = String(statement?.description || '');
   for (const m of desc.matchAll(/(?:^|\/)(?:EREF|BREF)\/([A-Z0-9-]{6,64})(?=[ \t]*(?:\/|$))/gim)) {
     const t = normal(m[1]);
     if (t.length >= 6) tokens.add(t);
   }
+  for (const m of desc.matchAll(/(?:^|[\s,;/])((?:NC|NB|HC|HK|FPS|FT|TRF|TT)[A-Z0-9-]{6,32})(?:\(\d{2}[A-Z]{3}\d{2}\))?(?=$|[\s,;/])/gim)) {
+    addRef(m[1]);
+  }
   return tokens;
+}
+
+function ocrMatchesBankReference(extracted, rawText, expectedRefs) {
+  if (!expectedRefs || !expectedRefs.size) return false;
+  const extractedRef = normal(extracted?.transfer_reference);
+  if (extractedRef.length >= 6 && expectedRefs.has(extractedRef)) return true;
+  if (extractedRef.length >= 10) {
+    for (const ref of expectedRefs) {
+      if (ref.length >= 10 && (extractedRef.startsWith(ref) || ref.startsWith(extractedRef))) return true;
+    }
+  }
+  const tokens = new Set((String(rawText || '').toUpperCase().match(/[A-Z0-9]+(?:-[A-Z0-9]+)*/g) || [])
+    .map(normal).filter(t => t.length >= 6));
+  for (const ref of expectedRefs) {
+    if (tokens.has(ref)) return true;
+    if (ref.length >= 10 && [...tokens].some(t => t.length > ref.length && t.startsWith(ref))) return true;
+  }
+  return false;
 }
 
 function matchingSender(item, contact, currency) {
@@ -257,16 +326,141 @@ async function discover(pool, org, statement, leads, deps = {}) {
   const results = await Promise.allSettled(nearby.slice(0,3).map(async item => {
     signal.throwIfAborted();
     const {file} = await download(org,item.message_id,item.attachment_id,undefined,signal);
-    const extracted = slips.suggestions(await ocrText(org,file,signal,deps.ocr));
+    const rawText = await ocrText(org,file,signal,deps.ocr);
+    const extracted = slips.suggestions(rawText);
     if (!agreesWithBank(extracted,statement)) return null;
     const {sender_email,sender_phone,...source} = item;
     const expectedRefs = statementReferenceTokens(statement);
-    const extractedRef = normal(extracted.transfer_reference);
-    return {...source, ...extracted, reference_match: extractedRef.length >= 6 && expectedRefs.has(extractedRef)};
+    return {...source, ...extracted, reference_match: ocrMatchesBankReference(extracted, rawText, expectedRefs)};
   }));
   const items = results.flatMap(r=>r.status==='fulfilled' && r.value ? [r.value] : []);
   limited ||= results.some(r=>r.status==='rejected');
   return {status:limited ? 'limited' : 'complete',items};
 }
 
-module.exports = { discover, ocrText, contactsFor };
+// Fallback matcher for third-party / alternate-name payers: when normal payer
+// name lookup returns no candidates, match strictly by bank reference + exact
+// currency & amount on a Switchboard receipt belonging to one of the open
+// exact-amount Tenafy invoices.
+async function discoverByBankReference(pool, org, statement, openInvoices, deps = {}) {
+  const expectedRefs = statementReferenceTokens(statement);
+  if (!expectedRefs.size || !Array.isArray(openInvoices) || !openInvoices.length) {
+    return { matched_invoice_ids: [], receipt: null };
+  }
+  const cacheKey = `${org}:${statement.date}:${statement.currency}:${statement.amount_minor}:${[...expectedRefs].sort().join(',')}:${openInvoices.map(i => i.id).sort().join(',')}`;
+  if (!deps.bypassCache) {
+    const cached = bankRefCache.get(cacheKey);
+    if (cached && cached.expires > Date.now()) return cached.value;
+  }
+
+  const signal = deps.signal || AbortSignal.timeout(8500);
+  const fetchList = deps.list || switchboard.list;
+  const download = deps.download || switchboard.download;
+  const bank = Date.parse(statement.date);
+
+  // Group open exact-amount invoices by tenant (up to 6 unique tenants).
+  const byTenant = new Map();
+  for (const inv of openInvoices) {
+    const tid = String(inv.tenant_id || '').trim();
+    if (!tid) continue;
+    if (!byTenant.has(tid)) {
+      if (byTenant.size >= 6) continue;
+      byTenant.set(tid, {
+        contact: {
+          id: tid,
+          first_name: inv.first_name,
+          last_name: inv.last_name,
+          email: inv.email,
+          secondary_email: inv.secondary_email,
+          phone: inv.phone,
+          secondary_phone: inv.secondary_phone,
+        },
+        leaseIds: [],
+        invoiceIds: [],
+      });
+    }
+    const entry = byTenant.get(tid);
+    if (inv.leasing_id) entry.leaseIds.push(String(inv.leasing_id));
+    entry.invoiceIds.push(String(inv.id));
+  }
+
+  const enrichedTenants = [];
+  for (const entry of byTenant.values()) {
+    const [enriched] = await loadContactWithThreads(pool, org, entry.contact, entry.leaseIds);
+    enrichedTenants.push({ tenantId: entry.contact.id, invoiceIds: entry.invoiceIds, contact: enriched });
+  }
+
+  const threadSet = new Set();
+  const phoneSet = new Set();
+  const emailSet = new Set();
+  for (const t of enrichedTenants) {
+    for (const id of t.contact.threads) threadSet.add(id);
+    for (const p of contactPhones(t.contact, statement.currency)) phoneSet.add(p);
+    for (const e of contactEmails(t.contact)) emailSet.add(e);
+  }
+
+  const matches = new Map();
+  const collect = items => {
+    for (const item of items || []) {
+      const received = Date.parse(item.received_at);
+      if (!Number.isFinite(received) || Math.abs(Math.floor(received / dayMs) - bank / dayMs) > 7) continue;
+      matches.set(item.message_id + ':' + item.attachment_id, item);
+    }
+  };
+
+  try {
+    const threadCalls = [...threadSet].slice(0, 6).map(conversationId =>
+      fetchList(org, { conversationId, includeSender: true, signal }));
+    const selectorList = [
+      ...[...phoneSet].map(senderPhone => ({ senderPhone })),
+      ...[...emailSet].map(senderEmail => ({ senderEmail })),
+    ].slice(0, 12);
+    const selectorCalls = selectorList.map(selector =>
+      fetchList(org, { date: statement.date, includeSender: true, signal, ...selector }));
+    const settled = await Promise.allSettled([...threadCalls, ...selectorCalls]);
+    for (const res of settled) {
+      if (res.status === 'fulfilled') collect(res.value.items);
+    }
+  } catch { /* Proceed with whatever attachments were collected. */ }
+
+  const nearby = [...matches.values()].sort(
+    (a, b) => Math.abs(Date.parse(a.received_at) - bank) - Math.abs(Date.parse(b.received_at) - bank)
+  );
+
+  let verifiedReceipt = null;
+  let verifiedItem = null;
+  for (const item of nearby.slice(0, 6)) {
+    if (signal.aborted) break;
+    try {
+      const { file } = await download(org, item.message_id, item.attachment_id, undefined, signal);
+      const rawText = await ocrText(org, file, signal, deps.ocr);
+      const extracted = slips.suggestions(rawText);
+      if (!agreesWithBank(extracted, statement)) continue;
+      if (!ocrMatchesBankReference(extracted, rawText, expectedRefs)) continue;
+      const { sender_email, sender_phone, ...source } = item;
+      verifiedItem = item;
+      verifiedReceipt = { ...source, ...extracted, reference_match: true };
+      break;
+    } catch { /* Try next candidate attachment. */ }
+  }
+
+  let matchedInvoiceIds = [];
+  if (verifiedReceipt && verifiedItem) {
+    const matchingTenants = enrichedTenants.filter(t => matchingSender(verifiedItem, t.contact, statement.currency));
+    if (matchingTenants.length === 1) {
+      matchedInvoiceIds = matchingTenants[0].invoiceIds;
+    } else if (openInvoices.length === 1) {
+      matchedInvoiceIds = [String(openInvoices[0].id)];
+    }
+  }
+
+  const value = { matched_invoice_ids: matchedInvoiceIds, receipt: verifiedReceipt };
+  if (!deps.bypassCache && (matchedInvoiceIds.length || verifiedReceipt)) {
+    bankRefCache.delete(cacheKey);
+    bankRefCache.set(cacheKey, { value, expires: Date.now() + 5 * 60000 });
+    if (bankRefCache.size > 150) bankRefCache.delete(bankRefCache.keys().next().value);
+  }
+  return value;
+}
+
+module.exports = { discover, discoverByBankReference, ocrText, contactsFor, statementReferenceTokens };

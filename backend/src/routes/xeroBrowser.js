@@ -1,6 +1,7 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const multer = require('multer');
+const { createHash } = require('node:crypto');
 const { authenticate, requirePermission, requireSuperAdmin, isSuperAdmin } = require('../middleware/auth');
 const { logActivity } = require('../utils/activityLog');
 const service = require('../services/xeroBrowserLookup');
@@ -8,10 +9,14 @@ const slips = require('../services/xeroPaymentSlips');
 const switchboardSlips = require('../services/switchboardPaymentSlips');
 const receiptDiscovery = require('../services/xeroReceiptDiscovery');
 const fillReview = require('../services/xeroFillReview');
+const contactReview = require('../services/xeroContactReview');
 const { getCatalog } = require('../services/xeroBankCatalog');
 const { resolveHistoryScope } = require('../services/switchboardHistorySearch');
 const { getMasterPool } = require('../config/poolRegistry');
 const router = express.Router();
+const ACCOUNTING_CREATE = 'LANDLORD/ACCOUNTING_CREATE';
+const receiptPermissions = ['LANDLORD/XERO_RECEIPT_ACCESS', ACCOUNTING_CREATE];
+const requireReceiptAccess = requirePermission(...receiptPermissions);
 
 // Bound unauthenticated traffic before auth/session and permission DB reads.
 // Express trusts only the local reverse proxy; use the library's IP key here.
@@ -112,7 +117,22 @@ const reviewLimiter = rateLimit({
 });
 router.post('/prepare-fill', reviewLimiter, async (req,res) => {
   try {
-    res.json({code:200,data:await fillReview.prepare(req.pool,String(req.user.orgId),req.body)});
+    const org = String(req.user.orgId);
+    const canDiscover = isSuperAdmin(req) || req.user.permissions?.some(permission=>['*', ...receiptPermissions].includes(permission));
+    res.json({code:200,data:await fillReview.prepare(req.pool,org,req.body,{
+      ...(canDiscover ? {
+        discoverByBankRef: (statement, openInvoices) => receiptDiscovery.discoverByBankReference(req.pool, org, statement, openInvoices),
+      } : {}),
+    })});
+  } catch (err) { error(res,err); }
+});
+router.post('/contact-from-tenafy', requirePermission(ACCOUNTING_CREATE), reviewLimiter, async (req,res) => {
+  try {
+    const result = await contactReview.review(req.pool,String(req.user.orgId),req.body);
+    if (result.status === 'created') {
+      await logActivity(req,'CREATE','xero_contact',result.contact.id,'Created Xero contact from reviewed Tenafy invoice',{invoice_id:req.body.candidate.id});
+    }
+    res.json({code:200,data:result});
   } catch (err) { error(res,err); }
 });
 router.post('/preview-allocation', reviewLimiter, async (req,res) => {
@@ -125,12 +145,15 @@ router.post('/lookup', async (req, res) => {
   try {
     // org_id and bank/currency IDs in a browser payload never select scope.
     const org = String(req.user.orgId);
-    const canDiscover = isSuperAdmin(req) || req.user.permissions?.some(permission=>['*','LANDLORD/ACCOUNTING_CREATE'].includes(permission));
+    const canDiscover = isSuperAdmin(req) || req.user.permissions?.some(permission=>['*', ...receiptPermissions].includes(permission));
     const result = await service.lookup(req.pool, org, req.body, {
       ...(req.body?.discover_receipts === true ? {
         discoverReceipts: (statement, leads) => canDiscover
           ? receiptDiscovery.discover(req.pool,org,statement,leads)
           : Promise.resolve({status:'permission_required',items:[]}),
+      } : {}),
+      ...(canDiscover ? {
+        discoverByBankRef: (statement, openInvoices) => receiptDiscovery.discoverByBankReference(req.pool, org, statement, openInvoices),
       } : {}),
       getHistoryScope: () => resolveHistoryScope(req.pool, String(req.user.orgId), getMasterPool()),
       findSlips: (mapping, statement) => slips.candidates(req.pool, String(req.user.orgId), mapping, statement),
@@ -139,8 +162,7 @@ router.post('/lookup', async (req, res) => {
   } catch (err) { error(res, err); }
 });
 
-const slipWrite = requirePermission('LANDLORD/ACCOUNTING_CREATE');
-router.post('/slips/switchboard/list', slipWrite, async (req,res) => {
+router.post('/slips/switchboard/list', requireReceiptAccess, async (req,res) => {
   try {
     const org = String(req.user.orgId);
     if (req.body?.expected_org_id !== org) return res.status(409).json({ code:409,message:'Reconnect to the expected Tenafy organisation.' });
@@ -157,7 +179,7 @@ router.post('/slips/switchboard/list', slipWrite, async (req,res) => {
   } catch (err) { error(res,err); }
 });
 
-router.post('/slips/switchboard/import', slipWrite, async (req,res) => {
+router.post('/slips/switchboard/import', requireReceiptAccess, async (req,res) => {
   try {
     const org = String(req.user.orgId);
     if (req.body?.expected_org_id !== org) return res.status(409).json({ code:409,message:'Reconnect to the expected Tenafy organisation.' });
@@ -172,10 +194,37 @@ router.post('/slips/switchboard/import', slipWrite, async (req,res) => {
     res.json({ code:200,data });
   } catch (err) { error(res,err); }
 });
+
+router.post('/slips/switchboard/original', requireReceiptAccess, async (req, res) => {
+  try {
+    const org = String(req.user.orgId);
+    if (req.body?.expected_org_id !== org) {
+      return res.status(409).json({ code: 409, message: 'Reconnect to the expected Tenafy organisation.' });
+    }
+    const { info, file } = await switchboardSlips.download(org, req.body.message_id, req.body.attachment_id);
+    const png = file.mimetype === 'image/png' &&
+      file.buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'));
+    const jpeg = file.mimetype === 'image/jpeg' &&
+      file.buffer.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'));
+    if (!info.conversation_id || (!png && !jpeg)) {
+      return res.status(415).json({ code: 415, message: 'Choose a PNG or JPEG receipt with a Switchboard source conversation.' });
+    }
+    res.json({ code: 200, data: {
+      name: `switchboard-receipt-${info.attachment_id}.${png ? 'png' : 'jpg'}`,
+      type: file.mimetype,
+      size: file.buffer.length,
+      sha256: createHash('sha256').update(file.buffer).digest('hex'),
+      base64: file.buffer.toString('base64'),
+      message_id: info.message_id,
+      attachment_id: info.attachment_id,
+      conversation_id: info.conversation_id,
+    } });
+  } catch (err) { error(res, err); }
+});
 const uploadSlip = multer({
   storage: multer.memoryStorage(), limits: { fileSize: slips.MAX_BYTES, files: 1, fields: 3, fieldSize: 1024 },
 }).single('slip');
-router.post('/slips', slipWrite, (req,res,next) => {
+router.post('/slips', requirePermission(ACCOUNTING_CREATE), (req,res,next) => {
   uploadSlip(req,res,err => {
     if (!err) return next();
     const code = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
@@ -191,7 +240,7 @@ router.post('/slips', slipWrite, (req,res,next) => {
   } catch (err) { error(res,err); }
 });
 
-router.post('/slips/:id/verify', slipWrite, async (req,res) => {
+router.post('/slips/:id/verify', requireReceiptAccess, async (req,res) => {
   try {
     const data = await slips.verify(req.pool,String(req.user.orgId),req.params.id,req.user.id,req.body);
     res.json({ code:200,data });
@@ -208,7 +257,7 @@ router.get('/slips/:id/original', async (req,res) => {
   catch (err) { error(res,err); }
 });
 
-router.post('/slips/:id/approve', slipWrite, async (req,res) => {
+router.post('/slips/:id/approve', requireReceiptAccess, async (req,res) => {
   try {
     const org = String(req.user.orgId);
     if (req.body?.expected_org_id !== org || req.body.confirmed !== true) {
@@ -222,7 +271,10 @@ router.post('/slips/:id/approve', slipWrite, async (req,res) => {
       if (typeof invoiceId !== 'string' || !/^\d{1,20}$/.test(invoiceId)) {
         return res.status(400).json({ code:400,message:'Invalid invoice.' });
       }
-      const invoices = await service.sourcesFor(mapping,statement).fetchInvoices(req.pool,org,statement);
+      const result = req.body.all_properties_fallback===true ? await service.lookup(req.pool,org,req.body) : null;
+      const invoices = result ? result.candidates.filter(candidate=>result.status==='leads' &&
+        result.all_properties_searched===true && candidate.kind==='invoice' && candidate.match_basis==='outside_bank_scope')
+        : await service.sourcesFor(mapping,statement).fetchInvoices(req.pool,org,statement);
       if (!invoices.some(invoice=>invoice.id===invoiceId && !invoice._property_unit)) {
         return res.status(409).json({ code:409,message:'That invoice is no longer a verified lead for this bank line.' });
       }

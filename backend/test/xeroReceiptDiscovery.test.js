@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { suggestions } = require('../src/services/xeroPaymentSlips');
-const { discover } = require('../src/services/xeroReceiptDiscovery');
+const { discover, discoverByBankReference, statementReferenceTokens } = require('../src/services/xeroReceiptDiscovery');
 
 test('suggestions parses multiline Standard Chartered and HSBC receipts including English dates and Hko OCR typos', () => {
   const scbOcr = [
@@ -240,4 +240,117 @@ test('discover finds receipts sent from secondary_phone and additional tenant de
 
   assert.equal(res2.items.length, 1);
   assert.equal(res2.items[0].message_id, 'msg-sec-phone');
+});
+
+test('suggestions parses Traditional Chinese HSBC transfer slips and discoverByBankReference matches third-party payer to open Tenafy invoice', async () => {
+  const hsbcChineseOcr = [
+    '滙豐轉賬',
+    '港元結單儲蓄',
+    '支賬戶口',
+    '579-469XXX-XXX',
+    'TANE RESID**** L*',
+    '**',
+    '入賬戶口',
+    '金額',
+    '轉賬日期',
+    '備註',
+    '004 - 滙豐',
+    '741-084602-001',
+    '1,180.00 HKD',
+    '2026年12月21日',
+    'Polar 2B Dec24-26',
+    '參考編號',
+    'NC2194458774',
+    '2026年12月21日',
+    '日期及時間',
+    '11:37香港時間',
+  ].join('\n');
+
+  assert.deepEqual(suggestions(hsbcChineseOcr), {
+    currency: 'HKD',
+    amount_minor: 118000,
+    transfer_date: '2026-12-21',
+    payer: null,
+    transfer_reference: 'NC2194458774',
+  });
+
+  const statement = {
+    date: '2026-12-21',
+    direction: 'received',
+    currency: 'HKD',
+    amount_minor: 118000,
+    payee: 'HO PUI KI ANGEL',
+    reference: '',
+    description: 'NC2194458774(21DEC26)',
+  };
+  assert.ok(statementReferenceTokens(statement).has('nc2194458774'));
+
+  const fakeJpeg = Buffer.concat([Buffer.from('ffd8ffe0', 'hex'), Buffer.alloc(32, 0x33)]);
+  const fakePool = {
+    async execute(sql) {
+      if (/FROM leasing l/i.test(sql) && !/FROM tenant/i.test(sql)) return [[]];
+      if (/FROM chat_session/i.test(sql)) return [[]];
+      return [[]];
+    },
+  };
+  const openInvoices = [
+    {
+      id: '1795572001217875200',
+      invoice_code: 'TRIV35994',
+      tenant_id: '1792384295597755600',
+      leasing_id: '1792384620414639600',
+      first_name: 'Wing Hang',
+      last_name: 'Ma',
+      phone: '+852 9791 6678',
+      secondary_phone: null,
+      email: 'angelho0729@gmail.com',
+      secondary_email: null,
+    },
+    {
+      id: '999999999999',
+      invoice_code: 'TRIV99999',
+      tenant_id: '888888888888',
+      leasing_id: '777777777777',
+      first_name: 'Other',
+      last_name: 'Tenant',
+      phone: '+852 9000 0000',
+      secondary_phone: null,
+      email: 'other@example.com',
+      secondary_email: null,
+    },
+  ];
+
+  const matched = await discoverByBankReference(fakePool, '8300127259922432', statement, openInvoices, {
+    bypassCache: true,
+    list: async (_org, opts) => {
+      if (opts.senderPhone === '85297916678') {
+        return {
+          items: [{
+            message_id: '2d9699e2-c913-4706-9f5a-0c7e7bd439ec',
+            attachment_id: '2d9699e2-c913-4706-9f5a-0c7e7bd439ec',
+            conversation_id: 'd02348c6-70f6-4f22-b30a-587fc076bc6a',
+            channel: 'whatsapp',
+            type: 'image/jpeg',
+            size: fakeJpeg.length,
+            received_at: '2026-12-21T03:37:30.000Z',
+            name: 'image.jpeg',
+            sender_phone: '85297916678',
+          }],
+          truncated: false,
+        };
+      }
+      return { items: [], truncated: false };
+    },
+    download: async () => ({
+      file: { buffer: fakeJpeg, mimetype: 'image/jpeg', originalname: 'image.jpeg' },
+    }),
+    ocr: {
+      extractText: async () => hsbcChineseOcr,
+    },
+  });
+
+  assert.deepEqual(matched.matched_invoice_ids, ['1795572001217875200']);
+  assert.equal(matched.receipt.message_id, '2d9699e2-c913-4706-9f5a-0c7e7bd439ec');
+  assert.equal(matched.receipt.reference_match, true);
+  assert.equal(matched.receipt.transfer_reference, 'NC2194458774');
 });

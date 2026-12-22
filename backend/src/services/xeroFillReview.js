@@ -1,4 +1,5 @@
 // Read-only preparation for an explicit browser fill. No Xero write API calls.
+const { randomUUID } = require('node:crypto');
 const browser = require('./xeroBrowserLookup');
 const xero = require('./xeroClient');
 const { normal } = require('../utils/xeroStatementIdentity');
@@ -6,7 +7,22 @@ const { personOrCompanyName } = require('../utils/personName');
 const { numberTokens } = require('./xeroUtilityHistory');
 const fail = (message,status=409) => { throw Object.assign(new Error(message),{status,reviewError:true}); };
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
-function list(response,key) { if(!Array.isArray(response?.[key])) fail('Xero review settings are unavailable.',503); return response[key]; }
+const networkCodes = new Set([
+  'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT',
+]);
+const oauthCodes = new Set(['invalid_grant', 'invalid_client', 'temporarily_unavailable']);
+
+function upstreamFailure(error) {
+  const upstream = error?.cause ?? error;
+  const status = upstream?.response?.status;
+  const networkCode = upstream?.code;
+  const oauthCode = upstream?.response?.data?.error;
+  return {
+    ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { upstream_status: status } : {}),
+    ...(networkCodes.has(networkCode) ? { network_code: networkCode } : {}),
+    ...(oauthCodes.has(oauthCode) ? { oauth_error: oauthCode } : {}),
+  };
+}
 
 async function previewAllocation(pool, orgId, body, options = {}) {
   if (body?.expected_org_id !== String(orgId)) fail('Reconnect to the expected Tenafy organisation.');
@@ -109,19 +125,25 @@ async function prepare(pool,orgId,body,options={}) {
     [candidate.code,candidate.tenant_name,candidate.property_name,candidate.unit_name].filter(Boolean).join(' · ');
   const draftNotices=[];
   const bankText=utility ? [...new Set([statement.reference, statement.description].filter(Boolean))].join('\n') : bankDescription(statement);
-  if(!utility && statement.direction==='received' && /\b(?:rent|rental)\b/i.test(candidate.category || '')){
+  if(!utility && statement.direction==='received'){
     const [[invoice]]=await pool.execute(
       'SELECT note FROM invoice WHERE id=? AND org_id=? AND invoice_code=? AND deleted_at IS NULL',
       [candidate.id,orgId,candidate.code]
     );
     if(!invoice) fail('The invoice changed. Look up the bank line again.');
     const note=String(invoice.note || '').trim().replace(/\s+/g,' ');
-    const rentReference=[candidate.code,note].filter(Boolean).join(' ');
-    if(rentReference.length<=255) reference=rentReference;
-    else draftNotices.push('The invoice notes are too long for the Xero Reference. Review a short reference before filling.');
-    if(!note) draftNotices.push('No rent period is recorded in the Tenafy invoice notes. Check the reference before filling.');
-    description=rentReference;
-    if(!bankText) draftNotices.push('Check Xero’s statement Description and add the bank text if available.');
+    if(/\b(?:rent|rental)\b/i.test(candidate.category || '')){
+      const rentReference=[candidate.code,note].filter(Boolean).join(' ');
+      if(rentReference.length<=255) reference=rentReference;
+      else draftNotices.push('The invoice notes are too long for the Xero Reference. Review a short reference before filling.');
+      if(!note) draftNotices.push('No rent period is recorded in the Tenafy invoice notes. Check the reference before filling.');
+      description=rentReference;
+      if(!bankText) draftNotices.push('Check Xero’s statement Description and add the bank text if available.');
+    } else if (note) {
+      const withNote=[description,note].filter(Boolean).join('\n');
+      if([withNote,bankText].filter(Boolean).join('\n').length<=1000) description=withNote;
+      else draftNotices.push('The invoice notes are too long for the Xero Description. Review them in Tenafy before filling.');
+    }
   }
   description=[description,bankText].filter(Boolean).join('\n');
   const bankReferences=[...new Set([candidate.code,reference])];
@@ -129,7 +151,34 @@ async function prepare(pool,orgId,body,options={}) {
     bankReferences.map(ref=>'Reference=='+JSON.stringify(ref)).join(' OR ');
   const remote=options.getRemote||xero.xeroApiGet;
   const controller=new AbortController();
-  const get=(pool,org,path,params)=>remote(pool,org,path,params,{signal:controller.signal,timeoutMs:12000});
+  const reviewStartedAt = performance.now();
+  const pending = new Map();
+  let failure;
+  const get = async (pool, org, path, params) => {
+    const startedAt = performance.now();
+    const request = { endpoint: path, stage: 'authorization', token_state: 'checking' };
+    pending.set(path, request);
+    try {
+      return await remote(pool, org, path, params, {
+        signal: controller.signal,
+        timeoutMs: 12000,
+        onTokenState: state => { request.token_state = state; },
+        onRequestStart: () => { request.stage = 'xero_api'; },
+      });
+    } catch (error) {
+      failure ??= { ...request, elapsed_ms: Math.round(performance.now() - startedAt), ...upstreamFailure(error) };
+      throw error;
+    } finally {
+      pending.delete(path);
+    }
+  };
+  const list = (response, key) => {
+    if (!Array.isArray(response?.[key])) {
+      failure = { endpoint: '/' + key, stage: 'response_shape' };
+      throw new Error('Xero review settings are unavailable.');
+    }
+    return response[key];
+  };
   let timer;
   try {
     const responses=await Promise.race([Promise.all([
@@ -138,7 +187,10 @@ async function prepare(pool,orgId,body,options={}) {
       get(pool,orgId,'/Contacts',{searchTerm:query.trim(),page:1,pageSize:100}),
       ...(utility ? [] : [get(pool,orgId,'/Invoices',{where:'InvoiceNumber=='+JSON.stringify(candidate.code)})]),
       get(pool,orgId,'/BankTransactions',{where:bankFilter}),
-    ]),new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(Object.assign(new Error('Xero review settings timed out. Retry shortly.'),{status:503,reviewError:true}));},12000);})]);
+    ]),new Promise((_,reject)=>{timer=setTimeout(()=>{
+      failure = { stage: 'deadline', pending: Array.from(pending.values()) };
+      reject(new Error('Xero review deadline exceeded'));
+    },12000);})]);
     const existingInvoices=utility ? [] : list(responses[4],'Invoices')
       .filter(i=>i.InvoiceNumber===candidate.code&&!['DELETED','VOIDED'].includes(i.Status));
     const bankTransactions=list(responses.at(-1),'BankTransactions');
@@ -192,14 +244,30 @@ async function prepare(pool,orgId,body,options={}) {
     const sameName=safeContacts.filter(c=>normal(c.name)===normal(candidate.tenant_name));
     const property=tracking.filter(t=>normal(t.name)==='property');
     const propertyOptions=property.length===1?matchingPropertyOptions(property[0].options,candidate.property_name):[];
+    if (candidate.match_basis === 'bank_reference_receipt') {
+      draftNotices.push('Matched by bank reference, currency and amount via Switchboard payment slip (bank payer name differed). Review before saving.');
+    }
     return {identity:current.identity,expires_at:current.expires_at,path:'create_details',candidate,
       fields:{date:statement.date,reference,description,amount_minor:statement.amount_minor,currency:statement.currency},
       catalogue:{accounts:safeAccounts,taxes:safeTaxes,tracking:tracking.map(t=>({...t,options:uniqueNames(t.options)})),contacts:safeContacts},
       defaults:{contact_id:sameName.length===1?sameName[0].id:null,property_category_id:property.length===1?property[0].id:null,property_option_id:propertyOptions.length===1?propertyOptions[0].id:null},
-      identity_verified:['name','name_and_reference','reference'].includes(candidate.match_basis || current.matching?.mode),
+      identity_verified:['name','name_and_reference','reference','bank_reference_receipt'].includes(candidate.match_basis || current.matching?.mode),
       attachment_source:'staff_selected_file',financial_writes:false,
       notices:[...draftNotices,'Choose the account and tax treatment explicitly. Existing Xero transactions must use Find & Match.','Select the original receipt from the Switchboard slip review or attach the original file in Xero.','The extension fills an unsaved form only. Staff click Save Transaction and final reconciliation.']};
-  } catch(error) { if(error.reviewError)throw error;fail('Could not load verified Xero contacts and settings. Reconnect or retry.',503); }
+  } catch (error) {
+    if (error.reviewError && !failure) throw error;
+    const errorId = randomUUID();
+    // Only fixed endpoint names, known statuses and timings are safe to record.
+    console.warn('[xero-fill-review] ' + JSON.stringify({
+      error_id: errorId,
+      review_elapsed_ms: Math.round(performance.now() - reviewStartedAt),
+      ...(failure ?? { stage: 'processing' }),
+    }));
+    const message = failure?.stage === 'deadline'
+      ? 'Xero review settings timed out. Retry shortly.'
+      : 'Could not load verified Xero contacts and settings. Retry.';
+    fail(message + ' Error ID: ' + errorId, 503);
+  }
   finally {clearTimeout(timer);controller.abort();}
 }
 module.exports={prepare,previewAllocation};
