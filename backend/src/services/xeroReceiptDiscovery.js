@@ -256,10 +256,15 @@ async function ocrText(org, file, signal, ocr = vision) {
   return text;
 }
 
-function agreesWithBank(extracted, statement) {
+function agreesWithBank(extracted, statement, item = null) {
   if (extracted.currency !== statement.currency || extracted.amount_minor !== statement.amount_minor) return false;
-  if (!extracted.transfer_date) return extracted.amount_source === 'wise_receipt';
-  const transfer = Date.parse(extracted.transfer_date), bank = Date.parse(statement.date);
+  const bank = Date.parse(statement.date);
+  if (!extracted.transfer_date) {
+    if (extracted.amount_source === 'wise_receipt' || extracted.transfer_date_now === true) return true;
+    const received = Date.parse(item?.received_at);
+    return Number.isFinite(received) && Number.isFinite(bank) && Math.abs(Math.floor(received / dayMs) - bank / dayMs) <= 3;
+  }
+  const transfer = Date.parse(extracted.transfer_date);
   return Number.isFinite(transfer) && Math.abs(transfer-bank) <= 7*dayMs;
 }
 
@@ -329,7 +334,7 @@ async function discover(pool, org, statement, leads, deps = {}) {
     const {file} = await download(org,item.message_id,item.attachment_id,undefined,signal);
     const rawText = await ocrText(org,file,signal,deps.ocr);
     const extracted = slips.suggestions(rawText);
-    if (!agreesWithBank(extracted,statement)) return null;
+    if (!agreesWithBank(extracted,statement,item)) return null;
     const {sender_email,sender_phone,...source} = item;
     const expectedRefs = statementReferenceTokens(statement);
     return {...source, ...extracted, reference_match: ocrMatchesBankReference(extracted, rawText, expectedRefs)};
@@ -436,7 +441,7 @@ async function discoverByBankReference(pool, org, statement, openInvoices, deps 
       const { file } = await download(org, item.message_id, item.attachment_id, undefined, signal);
       const rawText = await ocrText(org, file, signal, deps.ocr);
       const extracted = slips.suggestions(rawText);
-      if (!agreesWithBank(extracted, statement)) continue;
+      if (!agreesWithBank(extracted, statement, item)) continue;
       if (!ocrMatchesBankReference(extracted, rawText, expectedRefs)) continue;
       const { sender_email, sender_phone, ...source } = item;
       verifiedItem = item;
@@ -536,7 +541,7 @@ async function discoverCombinedByReceipt(pool, org, statement, combinedGroups, p
       const { file } = await download(org, item.message_id, item.attachment_id, undefined, signal);
       const rawText = await ocrText(org, file, signal, deps.ocr);
       const extracted = slips.suggestions(rawText);
-      if (!agreesWithBank(extracted, statement)) continue;
+      if (!agreesWithBank(extracted, statement, item)) continue;
       const refMatched = ocrMatchesBankReference(extracted, rawText, expectedRefs);
       // If both statement and receipt carry distinct non-matching bank refs, reject.
       if (expectedRefs.size && extracted.transfer_reference && normal(extracted.transfer_reference).length >= 6 && !refMatched) {

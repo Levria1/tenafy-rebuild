@@ -28,7 +28,8 @@ function validDate(value) {
 
 function parseSlipDate(raw) {
   const s = String(raw || '').trim()
-    .replace(/[,\s]+(?:at\s+)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm|hkt|gmt|utc|香港時間))?$/i, '')
+    .replace(/^(?:généré le|genere le|le|on|date)\s+/i, '')
+    .replace(/[,\s]+(?:at\s+)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm|hkt|gmt|utc|cet|cest|香港時間))?$/i, '')
     .trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return validDate(s) ? s : null;
   let m = /^(20\d{2})[年/](\d{1,2})[月/](\d{1,2})日?$/.exec(s);
@@ -36,20 +37,37 @@ function parseSlipDate(raw) {
     const iso = `${m[1]}-${String(Number(m[2])).padStart(2, '0')}-${String(Number(m[3])).padStart(2, '0')}`;
     return validDate(iso) ? iso : null;
   }
-  const months = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  const monthMap = {
+    jan: 1, janv: 1, ene: 1, gen: 1,
+    feb: 2, fev: 2, fevr: 2,
+    mar: 3, mars: 3,
+    apr: 4, avr: 4, abr: 4,
+    may: 5, mai: 5, mag: 5,
+    jun: 6, juin: 6, giu: 6,
+    jul: 7, juil: 7, lug: 7,
+    aug: 8, aout: 8, ago: 8,
+    sep: 9, sept: 9, set: 9,
+    oct: 10, okt: 10, ott: 10,
+    nov: 11,
+    dec: 12, dic: 12, dez: 12,
+  };
+  const lookupMonth = token => {
+    const cleanMon = String(token || '').normalize('NFD').replace(/[\u0300-\u036f.]/g, '').toLowerCase();
+    return monthMap[cleanMon] || monthMap[cleanMon.slice(0, 4)] || monthMap[cleanMon.slice(0, 3)] || 0;
+  };
   const cleaned = s.replace(/^(?:today|yesterday)[,\s]+/i, '')
     .replace(/^(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day)?[,\s]+/i, '')
     .trim();
-  m = /^(\d{1,2})(?:st|nd|rd|th)?[\s-]+([A-Za-z]{3,9})[\s-]+(20\d{2})$/i.exec(cleaned);
+  m = /^(\d{1,2})(?:st|nd|rd|th)?[\s-]+([\p{L}.]{3,12})[\s-]+(20\d{2})$/iu.exec(cleaned);
   if (m) {
-    const mon = months.indexOf(m[2].slice(0, 3).toLowerCase()) + 1;
+    const mon = lookupMonth(m[2]);
     if (!mon) return null;
     const iso = `${m[3]}-${String(mon).padStart(2, '0')}-${String(Number(m[1])).padStart(2, '0')}`;
     return validDate(iso) ? iso : null;
   }
-  m = /^([A-Za-z]{3,9})[\s-]+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20\d{2})$/i.exec(cleaned);
+  m = /^([\p{L}.]{3,12})[\s-]+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20\d{2})$/iu.exec(cleaned);
   if (m) {
-    const mon = months.indexOf(m[1].slice(0, 3).toLowerCase()) + 1;
+    const mon = lookupMonth(m[1]);
     if (!mon) return null;
     const iso = `${m[3]}-${String(mon).padStart(2, '0')}-${String(Number(m[2])).padStart(2, '0')}`;
     return validDate(iso) ? iso : null;
@@ -71,16 +89,22 @@ function suggestions(text) {
     return matches.length === 1 ? matches[0] : null;
   };
   const statedCurrency = unique(/\b(HKD|USD|EUR|GBP|SGD|JPY|CNY|AUD|CAD|CHF|NZD)(?=\b|\d)/gi)?.toUpperCase() || null;
-  const labelled = [...text.matchAll(/^[ \t]*(?:transfer amount|payment amount|amount paid|amount|轉賬金額|转账金额|付款金額|付款金额|金額|金额)[ \t]*[:：]?(?:[ \t]*\r?\n){0,2}[ \t]*(HK\$|HK0|HKO|港幣|港元|港币|[A-Z]{3}|\$)?[ \t]*([0-9][0-9,.]*)[ \t]*(?:(HK\$|HK0|HKO|港幣|港元|港币|[A-Z]{3}))?[ \t]*$/gim)];
+  const labelled = [...text.matchAll(/^[ \t]*(?:transfer amount|payment amount|amount paid|amount|montant|轉賬金額|转账金额|付款金額|付款金额|金額|金额)[ \t]*[:：]?(?:[ \t]*\r?\n){0,2}[ \t]*(HK\$|HK0|HKO|港幣|港元|港币|[A-Z]{3}|\$)?[ \t]*([0-9][0-9,.]*)[ \t]*(?:(HK\$|HK0|HKO|港幣|港元|港币|[A-Z]{3}))?[ \t]*$/gim)];
   // Wise's payment receipt repeats the amount in a sentence, for example
   // "We sent 15,000 HKD to ...". The label prevents unrelated totals matching.
   const wise = [...text.matchAll(/^[ \t]*(?:we|you) sent[ \t]+([0-9][0-9,.]*)[ \t]+([A-Z]{3})[ \t]+to[ \t]+\S/gim)];
   const completed = /^[ \t]*transfer completed[ \t]*$/im.test(text);
   const bank = completed ? [...text.matchAll(/^[ \t]*successfully transferred[ \t]+([A-Z]{3})[ \t]+([0-9][0-9,.]*)[ \t]+to(?:[ \t]+\S|[ \t]*\r?$)/gim)] : [];
-  const transfers = [...wise.map(match => [match[1], match[2]]), ...bank.map(match => [match[2], match[1]])];
-  // Columnar OCR (e.g. HSBC HK Chinese/English transfer slips & ATM advices)
-  // often lists all left-column labels together followed by right-column values.
-  const hasSlipHeader = /(?:金額|金额|轉賬|转账|amount|transfer|payment|receipt|付款|customer advice)/i.test(text);
+  // Hang Seng Bank inline sentence: "HKD6,500.00 has been successfully transferred to account ... on 2026-12-21 16:02."
+  const hangSeng = [...text.matchAll(/\b(HKD|USD|EUR|GBP|SGD|JPY|CNY|AUD|CAD|CHF|NZD)[ \t]*([0-9][0-9,]*(?:\.\d{1,2})?)[ \t]+has been successfully transferred\b/gi)];
+  const transfers = [
+    ...wise.map(match => [match[1], match[2]]),
+    ...bank.map(match => [match[2], match[1]]),
+    ...hangSeng.map(match => [match[2], match[1]]),
+  ];
+  // Columnar OCR (e.g. HSBC HK Chinese/English transfer slips, ATM advices,
+  // Revolut PDFs) often lists left-column labels together before values.
+  const hasSlipHeader = /(?:金額|金额|轉賬|转账|amount|montant|virement|transfer|payment|receipt|付款|customer advice|confirmation)/i.test(text);
   const standaloneAmounts = !labelled.length && !transfers.length && hasSlipHeader
     ? [...text.matchAll(/^[ \t]*(?:(HK\$|HK0|HKO|港幣|港元|港币|HKD|USD|EUR|GBP|SGD|JPY|CNY|AUD|CAD|CHF|NZD)[ \t]*\$?[ \t]*([0-9][0-9,]*(?:\.\d{1,2})?)|([0-9][0-9,]*(?:\.\d{1,2})?)[ \t]*(HK\$|HK0|HKO|港幣|港元|港币|HKD|USD|EUR|GBP|SGD|JPY|CNY|AUD|CAD|CHF|NZD))[ \t]*$/gim)]
       .map(m => [m[2] || m[3], normalizeCurrencyCode(m[1] || m[4])])
@@ -95,13 +119,20 @@ function suggestions(text) {
   const rawAmount = amountValues.length === 1 &&
     amounts.every(v => /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(v)) ? amountValues[0] : null;
   const wiseAmount = wise.length > 0 && !bank.length && wise.every(match => match[2].toUpperCase() === currency);
-  let dateMatches = [...new Set([...text.matchAll(/^[ \t]*(?:transfer date|payment date|transaction date|date and time|date|轉賬日期|转账日期|付款日期|交易日期|日期及時間|日期)[ \t]*[:：]?(?:[ \t]*\r?\n){0,2}[ \t]*([^\r\n]+?)[ \t]*$/gim)]
+  const transferDateNow = /(?:^|\n)[ \t]*(?:transfer date|轉賬日期|转账日期)[ \t]*[:：]?[\s\S]{0,120}(?:^|\n)[ \t]*(?:now|即時|立即)[ \t]*(?=\r?$|\n)/im.test(text);
+  let dateMatches = [...new Set([...text.matchAll(/^[ \t]*(?:transfer date|payment date|transaction date|date and time|date de l['’]op[ée]ration|g[ée]n[ée]r[ée] le|date|轉賬日期|转账日期|付款日期|交易日期|日期及時間|日期)[ \t]*[:：]?(?:[ \t]*\r?\n){0,2}[ \t]*([^\r\n]+?)[ \t]*$/gim)]
     .map(m => parseSlipDate(m[1]))
     .filter(Boolean))];
+  if (!dateMatches.length) {
+    // Inline Hang Seng / bank confirmation sentence dates ("... on 2026-12-21 16:02")
+    const inlineIso = [...text.matchAll(/\b(?:on|le|date)\s+(20\d{2}-\d{2}-\d{2})(?:\s+\d{1,2}:\d{2})?/gi)]
+      .map(m => parseSlipDate(m[1])).filter(Boolean);
+    dateMatches = [...new Set(inlineIso)];
+  }
   if (!dateMatches.length && hasSlipHeader) {
     const standaloneDates = [
       ...[...text.matchAll(/(?:^|\n)[ \t]*(20\d{2}年\d{1,2}月\d{1,2}日)[ \t]*(?=\r?$|\n)/g)].map(m => m[1]),
-      ...[...text.matchAll(/(?:^|\n)[ \t]*((?:(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day)?[,\s]+)?\d{1,2}(?:st|nd|rd|th)?[\s-]+[A-Za-z]{3,9}[\s-]+20\d{2}(?:[,\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm|hkt|gmt|utc))?)?)[ \t]*(?=\r?$|\n)/gim)].map(m => m[1]),
+      ...[...text.matchAll(/(?:^|\n)[ \t]*(?:g[ée]n[ée]r[ée] le\s+)?((?:(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day)?[,\s]+)?\d{1,2}(?:st|nd|rd|th)?[\s-]+[\p{L}.]{3,12}[\s-]+20\d{2}(?:[,\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm|hkt|gmt|utc))?)?)[ \t]*(?=\r?$|\n)/gimu)].map(m => m[1]),
     ];
     dateMatches = [...new Set(standaloneDates.map(parseSlipDate).filter(Boolean))];
   }
@@ -110,10 +141,13 @@ function suggestions(text) {
   if (currency && rawAmount && /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(rawAmount)) {
     try { amount = decimalMinor(rawAmount.replaceAll(',', ''), currencyDigits(currency)); } catch { /* Manual review. */ }
   }
-  const reference = unique(/^[ \t]*(?:receipt number|transaction reference(?: number)?|transfer reference(?: number)?|fps reference(?: number)?|reference(?: number)?|參考編號|参考编号|交易編號|交易编号|轉賬編號|转账编号|轉數快參考編號|收據編號|收据编号)[ \t]*(?:[:：][ \t]*|\r?\n[ \t]*)([A-Z0-9][A-Z0-9-]{5,63})[ \t]*$/gim);
+  const reference = unique(/^[ \t]*(?:receipt number|transaction reference(?: number)?|transfer reference(?: number)?|fps reference(?: number)?|end to end reference|r[ée]f[ée]rence de la transaction|reference(?: number)?|參考編號|参考编号|交易編號|交易编号|轉賬編號|转账编号|轉數快參考編號|收據編號|收据编号)[ \t]*(?:[:：][ \t]*|\r?\n[ \t]*)([A-Z0-9][A-Z0-9-]{5,63})[ \t]*$/gim);
   const transactionId = completed ? unique(/^[ \t]*transaction id[ \t]*[:：]?[ \t]*(?:\r?\n[ \t]*)?([a-z0-9-]{6,64})[ \t]*$/gim) : null;
   return {
-    currency, amount_minor: amount, ...(wiseAmount && amount ? {amount_source:'wise_receipt'} : {}), transfer_date: validDate(date) ? date : null,
+    currency, amount_minor: amount,
+    ...(wiseAmount && amount ? {amount_source:'wise_receipt'} : {}),
+    ...(transferDateNow && !validDate(date) ? {transfer_date_now:true} : {}),
+    transfer_date: validDate(date) ? date : null,
     payer: clean(unique(/^\s*(?:payer|sender|remitter)\s*[:：]\s*([^\r\n]+)$/gim), 180) || null,
     transfer_reference: clean(reference && transactionId && reference.toLowerCase() !== transactionId.toLowerCase()
       ? null : reference || transactionId, 180) || null,

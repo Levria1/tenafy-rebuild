@@ -468,3 +468,63 @@ test('suggestions parses HSBC ATM Customer Advice slip and discoverCombinedByRec
   assert.equal(res.receipt.message_id, '3710e4ad-d625-4e6b-8adb-53d2b4fa33eb');
   assert.equal(res.receipt.amount_minor, 1602000);
 });
+
+test('suggestions parses Hang Seng inline date, HSBC One Transfer date Now, and French Revolut PDF slips', () => {
+  const hangSengOcr = [
+    'Hang Seng Personal Banking',
+    'HKD6,500.00 has been successfully transferred to account /',
+    'Proxy ID 741084XXX001 on 2026-12-21 16:02.',
+    'Transaction completed',
+    'Reference number: NC2195610042',
+  ].join('\n');
+  assert.deepEqual(suggestions(hangSengOcr), {
+    currency: 'HKD',
+    amount_minor: 650000,
+    transfer_date: '2026-12-21',
+    payer: null,
+    transfer_reference: 'NC2195610042',
+  });
+
+  const hsbcNowOcr = [
+    'Confirmation',
+    'From',
+    'To',
+    'Amount',
+    'Fees',
+    'Transfer date',
+    'Remarks',
+    'HSBC One HKD Savings',
+    'TANE RESIDENCE LIMITED',
+    '15,500.00 HKD',
+    'Waived',
+    'Now',
+    'Burcu M 7C Sheung Wan',
+  ].join('\n');
+  assert.deepEqual(suggestions(hsbcNowOcr), {
+    currency: 'HKD',
+    amount_minor: 1550000,
+    transfer_date_now: true,
+    transfer_date: null,
+    payer: null,
+    transfer_reference: null,
+  });
+
+  const revolutFrenchOcr = [
+    'Revolut Bank',
+    'GUILLEM JIMENEZ',
+    'Détails du virement',
+    'Montant',
+    'Frais',
+    '6,943.50 HKD',
+    '€0.50',
+    'Confirmation de virement',
+    'Généré le 22 déc. 2026',
+  ].join('\n');
+  assert.deepEqual(suggestions(revolutFrenchOcr), {
+    currency: 'HKD',
+    amount_minor: 694350,
+    transfer_date: '2026-12-22',
+    payer: null,
+    transfer_reference: null,
+  });
+});

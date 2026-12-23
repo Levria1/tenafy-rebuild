@@ -208,11 +208,14 @@ router.post('/slips/switchboard/original', requireReceiptAccess, async (req, res
       file.buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'));
     const jpeg = file.mimetype === 'image/jpeg' &&
       file.buffer.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'));
-    if (!info.conversation_id || (!png && !jpeg)) {
-      return res.status(415).json({ code: 415, message: 'Choose a PNG or JPEG receipt with a Switchboard source conversation.' });
+    const pdf = file.mimetype === 'application/pdf' &&
+      file.buffer.subarray(0, 5).toString() === '%PDF-';
+    if (!info.conversation_id || (!png && !jpeg && !pdf)) {
+      return res.status(415).json({ code: 415, message: 'Choose a PNG, JPEG or PDF receipt with a Switchboard source conversation.' });
     }
+    const ext = png ? 'png' : jpeg ? 'jpg' : 'pdf';
     res.json({ code: 200, data: {
-      name: `switchboard-receipt-${info.attachment_id}.${png ? 'png' : 'jpg'}`,
+      name: `switchboard-receipt-${info.attachment_id}.${ext}`,
       type: file.mimetype,
       size: file.buffer.length,
       sha256: createHash('sha256').update(file.buffer).digest('hex'),
