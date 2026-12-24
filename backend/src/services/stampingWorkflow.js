@@ -29,9 +29,11 @@ function readCapability(secret, token, purpose) {
 }
 const ALLOWED = {
   ready: ['preparing'],
-  preparing: ['review_ready', 'verification_required', 'failed', 'uncertain'],
-  verification_required: ['preparing', 'review_ready', 'uncertain'],
+  preparing: ['review_ready', 'draft_saving', 'verification_required', 'failed', 'uncertain'],
+  verification_required: ['preparing', 'review_ready', 'draft_saving', 'uncertain'],
   review_ready: [],
+  draft_saving: ['draft_saved', 'uncertain'],
+  draft_saved: [],
   submission_pending: ['uncertain'],
   payment_pending: ['uncertain'],
   uncertain: [], failed: [], stamped: [],
@@ -41,7 +43,7 @@ function transition(job, status, details = {}) {
     throw new StampingError('This stamping step cannot be repeated. Check the existing application before trying again.', 409);
   }
   const next = { status };
-  if (status === 'review_ready') {
+  if (['review_ready', 'draft_saving'].includes(status)) {
     if (!/^\d{1,11}(\.\d{1,2})?$/.test(String(details.amount_due))) throw new StampingError('The amount calculated by IRD is required.');
     next.amount_due = Number(details.amount_due).toFixed(2);
   }

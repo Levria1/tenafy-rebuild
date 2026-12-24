@@ -178,7 +178,18 @@ test('synthetic organisation: migration twice, signed-document launch, review-on
   const trackingRun = await launch('505');
   const trackingClaim = await claim(token(trackingRun));
   const trackingSession = trackingClaim.body.data.session_token;
-  const trackingReview = (await event(trackingSession, 'review_ready', { amount_due: '570' })).body.data;
+  assert.equal(trackingClaim.body.data.action, 'save_draft');
+  assert.equal((await event(trackingSession, 'draft_saved')).status, 409);
+  changed = true;
+  assert.equal((await event(trackingSession, 'draft_saving', { amount_due: '570' })).status, 409);
+  changed = false;
+  const saving = await event(trackingSession, 'draft_saving', { amount_due: '570' });
+  assert.equal(saving.body.data.status, 'draft_saving');
+  assert.equal((await confirmNoFiling(saving.body.data.id, saving.body.data.version)).status, 409);
+  const trackingReview = (await event(trackingSession, 'draft_saved')).body.data;
+  assert.equal(trackingReview.status, 'draft_saved');
+  assert.equal(trackingReview.filing_recorded, false);
+  assert.equal((await event(trackingSession, 'draft_saved')).body.data.version, trackingReview.version);
   const trackingPath = `/jobs/${trackingReview.id}`;
   const submission = { submitted_on: '2026-01-01', instrument_reference: 'IRNTRACKING', version: trackingReview.version };
   const pay = (job, paidOn, headers = staff) => call('POST', trackingPath + '/payment', { paid_on: paidOn, confirmed_payment: true, version: job.version }, headers);
@@ -232,13 +243,13 @@ test('synthetic organisation: migration twice, signed-document launch, review-on
       path.join(__dirname,'../test-support/stampingReviewRoundTrip.py'),process.env.STAMP_HELPER_DIR,
       `http://127.0.0.1:${server.address().port}`,
     ],{timeout:30000});
-    assert.match(run.stdout,/Stopped at Sign & Submit/);
+    assert.match(run.stdout,/Saved draft in eTAX fixture/);
     const [[review]]=await pool.execute('SELECT id, status, amount_due, instrument_reference FROM stamping_job WHERE org_id=? AND request_id=?',['1','504']);
-    assert.equal(review.status,'review_ready');
+    assert.equal(review.status,'draft_saved');
     assert.equal(review.amount_due,'900.00');
     assert.equal(review.instrument_reference,null);
     const [audit]=await pool.execute('SELECT status FROM stamping_event WHERE org_id=? AND job_id=?',['1',review.id]);
-    assert.deepEqual(audit.map(row=>row.status).sort(),['preparing','preparing','ready','review_ready','verification_required']);
-    t.diagnostic('Actual companion HTTP client picked up the remote job. Fixture Chromium stopped at Sign & Submit and Tenafy persisted review_ready.');
+    assert.deepEqual(audit.map(row=>row.status).sort(),['draft_saved','draft_saving','preparing','preparing','ready','verification_required']);
+    t.diagnostic('Actual companion HTTP client picked up the remote job. Fixture Chromium confirmed the draft save and Tenafy persisted draft_saved.');
   }
 });

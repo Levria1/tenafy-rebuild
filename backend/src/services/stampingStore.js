@@ -92,10 +92,11 @@ async function advance(pool, { orgId, jobId, session, status, details, sourceHas
   return transaction(pool, async conn => {
     const job = await get(conn, orgId, jobId, true);
     if (job.session_hash !== hash(session)) throw new StampingError('Workstation session no longer valid.', 401);
-    if (status === 'review_ready' && sourceHash !== job.source_hash) throw new StampingError('Contract changed since preparation. Review the signed PDF again.', 409);
+    const recordsAssessment = ['review_ready', 'draft_saving'].includes(status);
+    if (recordsAssessment && sourceHash !== job.source_hash) throw new StampingError('Contract changed since preparation. Review the signed PDF again.', 409);
     // Idempotent delivery of exactly the same observation is safe. Never repeat a portal action.
     if (job.status === status) {
-      if (status === 'review_ready' && Number(job.amount_due) !== Number(details.amount_due)) throw new StampingError('Conflicting IRD amount.', 409);
+      if (recordsAssessment && Number(job.amount_due) !== Number(details.amount_due)) throw new StampingError('Conflicting IRD amount.', 409);
       return job;
     }
     const next = transition(job, status, details);
@@ -109,7 +110,7 @@ async function recordSubmission(pool, { orgId, jobId, userId, version, reference
     const job = await get(conn, orgId, jobId, true);
     if (job.submitted_on === submittedOn && job.instrument_reference === reference) return job;
     if (Number(job.version) !== version || job.submitted_on || job.paid_on || job.certificate_file_id ||
-      !['review_ready', 'uncertain', 'payment_pending'].includes(job.status) || job.amount_due == null ||
+      !['review_ready', 'draft_saved', 'uncertain', 'payment_pending'].includes(job.status) || job.amount_due == null ||
       (job.instrument_reference && job.instrument_reference !== reference)) {
       throw new StampingError('Check the existing stamping job before recording a submission.', 409);
     }
@@ -140,7 +141,7 @@ async function certificate(pool, { orgId, jobId, userId, reference, number, amou
       if (job.instrument_reference !== reference || job.certificate_number !== number || Number(job.amount_paid) !== Number(amount)) throw new StampingError('Conflicting certificate.', 409);
       return job;
     }
-    if (!['review_ready', 'payment_pending', 'uncertain', 'paid'].includes(job.status) ||
+    if (!['review_ready', 'draft_saved', 'payment_pending', 'uncertain', 'paid'].includes(job.status) ||
       (job.submitted_on && job.status !== 'paid') ||
       (job.status === 'payment_pending' && !job.instrument_reference) ||
       (job.instrument_reference && job.instrument_reference !== reference)) {
@@ -158,7 +159,7 @@ async function certificate(pool, { orgId, jobId, userId, reference, number, amou
 async function markUncertain(pool, orgId, jobId, userId) {
   return transaction(pool, async conn => {
     const job = await get(conn, orgId, jobId, true);
-    if (job.submitted_on || !['preparing', 'review_ready', 'verification_required', 'submission_pending', 'payment_pending'].includes(job.status)) throw new StampingError('This job cannot be moved to verification.', 409);
+    if (job.submitted_on || !['preparing', 'review_ready', 'draft_saving', 'verification_required', 'submission_pending', 'payment_pending'].includes(job.status)) throw new StampingError('This job cannot be moved to verification.', 409);
     const result = await update(conn, job, { status: 'uncertain', session_hash: null, error_code: 'staff_verification_required' });
     await event(conn, orgId, job.id, 'uncertain', { type: 'staff', id: userId });
     return result;

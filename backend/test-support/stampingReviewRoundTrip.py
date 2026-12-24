@@ -1,4 +1,4 @@
-"""Join the actual review-only companion to the loopback Tenafy test server."""
+"""Join the actual draft-saving companion to the loopback Tenafy test server."""
 import copy
 import json
 import sys
@@ -14,7 +14,8 @@ def main():
     from playwright.sync_api import sync_playwright
     from tenafy_stamp.api import Api
     from tenafy_stamp.browser import DETAILS, REVIEW, run_job
-    from test_browser_review import COUNTS, MAPPER, PARTIES, PAYLOAD, URL, counts, details, parties, review
+    from test_browser_review import (COUNTS, DRAFT_CONFIRMATION, MAPPER, PARTIES, PAYLOAD, URL,
+                                     counts, details, parties, review, save_and_quit)
 
     def staff(route, body=None):
         request = urllib.request.Request(
@@ -41,11 +42,16 @@ def main():
 
     pages = {
         '/': '<a target="_blank" href="' + DETAILS + '">Enter tenancy details</a>',
-        DETAILS: details(), COUNTS: counts(), PARTIES: parties(), REVIEW: review(),
+        DETAILS: details(), COUNTS: counts(), PARTIES: parties(),
+        REVIEW: review().replace('window.submitted=true', "location.href='/unexpected-submission'") + save_and_quit(),
+        DRAFT_CONFIRMATION: '<p>Your draft has been saved successfully.</p>',
     }
+
+    requests = []
 
     def serve_fixture(route):
         request = route.request.url
+        requests.append(request)
         if request.startswith(URL + '/') and request[len(URL):] in pages:
             route.fulfill(content_type='text/html', body=pages[request[len(URL):]])
         else:
@@ -62,11 +68,12 @@ def main():
                 '1', profile, testing=True, on_open=lambda entry: entry.get_by_role('link').click(),
                 workstation=workstation,
             )
-            assert page.url == URL + REVIEW and not page.is_closed()
-            assert not page.evaluate('Boolean(window.submitted)')
+            assert page.is_closed()
+            assert requests.count(URL + DRAFT_CONFIRMATION) == 1
+            assert URL + '/unexpected-submission' not in requests
             job = staff('/jobs/' + str(launch['job']['id']))
-            assert job['status'] == 'review_ready' and job['amount_due'] == '900.00'
-    print('Stopped at Sign & Submit')
+            assert job['status'] == 'draft_saved' and job['amount_due'] == '900.00'
+    print('Saved draft in eTAX fixture')
 
 
 if __name__ == '__main__':
