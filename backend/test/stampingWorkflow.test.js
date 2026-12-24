@@ -132,6 +132,20 @@ test('states cannot skip review, restart a possibly submitted filing or claim st
   assert.deepEqual(w.transition({status:'preparing'},'review_ready',{amount_due:'570'}),{status:'review_ready',amount_due:'570.00'});
 });
 
+test('a confirmed draft is distinct from a save in progress and from filing', () => {
+  const preparing = {status: 'preparing'};
+  assert.throws(() => w.transition(preparing, 'draft_saved'), e => e.status === 409);
+  const saving = w.transition(preparing, 'draft_saving', {amount_due: '570'});
+  assert.deepEqual(saving, {status: 'draft_saving', amount_due: '570.00'});
+  const saved = w.transition(saving, 'draft_saved');
+  assert.deepEqual(saved, {status: 'draft_saved'});
+  assert.equal(w.hasFilingRecord(saved), false);
+  assert.equal(w.canRetryWithoutFiling(saved), false);
+  assert.throws(() => w.transition(saved, 'draft_saving', {amount_due: '570'}), e => e.status === 409);
+  assert.deepEqual(w.transition(saving, 'uncertain', {error_code: 'draft_save_confirmation_missing'}),
+    {status: 'uncertain', error_code: 'draft_save_confirmation_missing'});
+});
+
 test('review edits preserve document identity, remove stale estimates and do not invent a short-contract exemption',()=>{
   const base=payload();base.duty_estimate={duty:570};base.rent.monthly_rent=19000;
   const reviewed=w.reviewedPayload(base,{term:{start:'2026-12-01',end:'2026-12-14'},rent:{field:'total',amount:8000}});

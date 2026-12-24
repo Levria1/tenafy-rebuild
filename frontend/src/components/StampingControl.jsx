@@ -6,12 +6,12 @@ import { stamping } from '../lib/api';
 import { useAuth } from './Layout';
 
 const { Text } = Typography;
-const labels = { ready: 'Ready', preparing: 'Preparing', review_ready: 'Review in eTAX', verification_required: 'Verification needed', submission_pending: 'Submitting — verify before retry', payment_pending: 'Awaiting payment', paid: 'Paid · certificate needed', uncertain: 'Verify in IRD', failed: 'Preparation stopped', stamped: 'Stamped · paid' };
-const running = ['preparing', 'review_ready', 'verification_required', 'submission_pending'];
+const labels = { ready: 'Ready', preparing: 'Preparing', review_ready: 'Review in eTAX', draft_saving: 'Saving draft', draft_saved: 'Draft saved', verification_required: 'Verification needed', submission_pending: 'Submitting — verify before retry', payment_pending: 'Awaiting payment', paid: 'Paid · certificate needed', uncertain: 'Verify in IRD', failed: 'Preparation stopped', stamped: 'Stamped · paid' };
+const running = ['preparing', 'review_ready', 'draft_saving', 'verification_required', 'submission_pending'];
 const mutable = job => !job || (!job.filing_recorded && !job.remote_queued && ['ready', 'failed'].includes(job.status));
 export const isUnpaidStamp = job => job?.status === 'payment_pending' && Boolean(job.submitted_on);
 const jobLabel = job => job.remote_queued ? 'Queued on TanePayments' : isUnpaidStamp(job) ? 'Submitted · unpaid' : (labels[job.status] || job.status);
-const jobColor = job => isUnpaidStamp(job) ? 'red' : ['paid', 'stamped'].includes(job.status) ? 'green'
+const jobColor = job => isUnpaidStamp(job) ? 'red' : ['draft_saved', 'paid', 'stamped'].includes(job.status) ? 'green'
   : ['uncertain', 'submission_pending'].includes(job.status) ? 'orange' : 'blue';
 const todayInHongKong = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Hong_Kong', dateStyle: 'short' }).format(new Date());
 const areas = { H: 'Hong Kong', K: 'Kowloon', N: 'New Territories' };
@@ -237,17 +237,17 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
   const missing = context && !locked ? missingFields(values) : [];
   const sourceWarnings = (context?.payload?.warnings || []).filter(w => !resolvedWarnings.has(w.code));
   const canRecordSubmission = canEdit && !job?.submitted_on && job?.amount_due != null
-    && ['review_ready', 'payment_pending', 'uncertain'].includes(job?.status);
+    && ['review_ready', 'draft_saved', 'payment_pending', 'uncertain'].includes(job?.status);
   const canRecordPayment = canEdit && isUnpaidStamp(job);
   const canRecordCertificate = canEdit && (job?.status === 'paid'
-    || (!job?.submitted_on && ['review_ready', 'payment_pending', 'uncertain'].includes(job?.status)));
+    || (!job?.submitted_on && ['review_ready', 'draft_saved', 'payment_pending', 'uncertain'].includes(job?.status)));
   const nextStep = canRecordPayment ? 'payment' : canRecordSubmission ? 'submission' : null;
   const nextAction = nextStep === 'payment' ? 'Record payment' : 'Record submission';
   const workstationConfigured = Boolean(workstation?.configured);
   const canPrepare = confirmed && !missing.length;
   const draftFields = values.address || {};
   const options = [];
-  if (!locked && workstationConfigured) options.push({ key: 'local', label: 'Prepare on this Windows PC', disabled: !canPrepare || loading, onClick: () => launch(false) });
+  if (!locked && workstationConfigured) options.push({ key: 'local', label: 'Save draft on this Windows PC', disabled: !canPrepare || loading, onClick: () => launch(false) });
   if (job) options.push({ key: 'xml', label: 'Export IRD XML', onClick: async () => {
     try {
       const res = await stamping.xml(job.id);
@@ -269,17 +269,17 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
         {!locked && <div>
           <div aria-live="polite"><Text type="secondary">{missing.length
             ? `Complete ${missing.length} required ${missing.length === 1 ? 'field' : 'fields'} to continue.`
-            : !confirmed ? 'Confirm the agreement to continue.' : workstationConfigured && !workstation.available ? 'TanePayments is offline or busy.' : 'Ready to prepare.'}</Text></div>
+            : !confirmed ? 'Confirm the agreement to continue.' : workstationConfigured && !workstation.available ? 'TanePayments is offline or busy.' : 'Ready to save a draft.'}</Text></div>
           <Text type="secondary" style={{ fontSize: 12 }}>
             {workstationConfigured && (workstation.available ? <Text type="success" style={{ fontSize: 'inherit' }}>TanePayments is available. </Text> : null)}
-            The helper stops at Sign &amp; Submit.
+            The helper saves the draft in eTAX for staff to retrieve later.
           </Text>
         </div>}
         <Space wrap style={{ marginLeft: 'auto' }}>
           {optionMenu}
           {!locked && <Button type="primary" loading={loading} disabled={!canPrepare || (workstationConfigured && !workstation.available)}
             onClick={() => launch(workstationConfigured)}>
-            {workstationConfigured ? 'Prepare on TanePayments' : 'Prepare on this Windows PC'}
+            {workstationConfigured ? 'Save draft on TanePayments' : 'Save draft on this Windows PC'}
           </Button>}
           {locked && job?.status === 'uncertain' && job.can_retry_without_filing
             && <Button onClick={confirmNoFiling}>Confirm no filing and retry</Button>}
@@ -332,6 +332,8 @@ export default function StampingControl({ requestId, initialJob, onChange }) {
             : isUnpaidStamp(job) ? 'Pay in eTAX, then record the payment here.'
             : job.status === 'paid' ? 'Attach the IRD stamp certificate to complete this filing.'
             : job.status === 'review_ready' ? 'Review and submit in eTAX on the PC that prepared it. Record the submission here once eTAX accepts it.'
+            : job.status === 'draft_saved' ? 'Open Retrieve Records in eTAX under the account that saved the draft. After submitting in eTAX, record the submission here.'
+            : job.status === 'draft_saving' ? 'Waiting for eTAX to confirm the draft was saved.'
             : job.status === 'preparing' ? 'The helper is filling and checking the application on the Windows PC.'
             : 'Check eTAX for a saved draft, submitted application or payment before preparing another attempt.'}
           style={{ marginBottom: 12 }} />}

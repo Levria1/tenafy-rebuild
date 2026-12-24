@@ -66,6 +66,7 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
   }
   const claimResponse = (res, result) => success(res, {
     job: workflow.publicJob(result.job), payload: result.job.payload_json, session_token: result.session,
+    action: 'save_draft',
   });
   router.post('/companion/workstation/poll', pollLimited, workstationAuth, handle(async (req, res) => {
     const nextJob = await store.nextRemote(await getPool(workstationOrg), workstationOrg);
@@ -95,12 +96,12 @@ function createStampingRouter({ auth = authenticate, permission = requirePermiss
   }));
   router.post('/companion/events', limited, helper, handle(async (req, res) => {
     const { orgId, jobId, token } = req.stamp;
-    if (!['preparing', 'verification_required', 'review_ready', 'failed', 'uncertain'].includes(req.body.status)) {
-      throw new workflow.StampingError('The workstation stops at Sign & Submit. Staff complete filing and payment in the portal.', 409);
+    if (!['preparing', 'verification_required', 'review_ready', 'draft_saving', 'draft_saved', 'failed', 'uncertain'].includes(req.body.status)) {
+      throw new workflow.StampingError('Staff complete filing and payment in eTAX.', 409);
     }
     const job = await store.authorizeSession(req.pool, orgId, jobId, token);
     let currentHash;
-    if (req.body.status === 'review_ready') currentHash = sourceHash(await context(req.pool, orgId, job.request_id));
+    if (['review_ready', 'draft_saving'].includes(req.body.status)) currentHash = sourceHash(await context(req.pool, orgId, job.request_id));
     const result = await store.advance(req.pool, { orgId, jobId, session: token, status: req.body.status,
       details: { amount_due: req.body.amount_due, error_code: req.body.error_code }, sourceHash: currentHash });
     success(res, workflow.publicJob(result));
